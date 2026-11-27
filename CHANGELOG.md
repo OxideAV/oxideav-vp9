@@ -34,7 +34,13 @@ All notable changes to `oxideav-vp9` are recorded here.
     against;
   - **transform size and skip**: elected by distortion plus `lambda`
     times estimated token bits instead of a non-zero count;
-  - **keyframes** at three quarters of `q`;
+  - **keyframes** at three quarters of `q`, their partition tree,
+    transform sizes and modes planned by rate-distortion (each node
+    as one leaf against its four children) instead of the
+    quadrant-mean rule that left nearly every block at 64x64 with
+    32x32 transforms: a 448x256 fractal keyframe drops from 16.0 kB at
+    42.9 dB to 10.3 kB at 47.0 dB, a synthetic test pattern from
+    17.4 kB at 42.7 dB to 7.4 kB at 49.9 dB;
   - **loop filter**: the level by a bracketing descent (eleven passes
     at most) instead of all 63 levels, eight sharpness values and
     sixty delta probes.
@@ -49,9 +55,9 @@ All notable changes to `oxideav-vp9` are recorded here.
 - The framework encoder's default lossy stream changed (see the
   `effort` ladder under Added): on 448x256 clips at q 60..180 it is
   **6–8x faster** (0.158 → 0.022 s/frame on a 24-frame fractal zoom at
-  q = 110, one thread) and **BD-rate −32 %** on average against the
-  previous output (fractal zoom −26 %, synthetic test pattern +6 %,
-  two textured pans with noise −57 % / −51 %; PSNR against the
+  q = 110, one thread) and **BD-rate −38 %** on average against the
+  previous output (fractal zoom −38 %, synthetic test pattern −13 %,
+  two textured pans with noise −55 % / −46 %; PSNR against the
   source measured with a black-box decoder). `reference_search=true`
   restores the previous bytes.
 - A frame's loop-filter header re-assembly rewrites the decisions of

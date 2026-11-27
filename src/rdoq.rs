@@ -224,6 +224,15 @@ pub(crate) struct BlockRd {
     pub rate: u64,
 }
 
+/// [`MODE_LAMBDA`] times one bit at the luma AC quantizer `ac_q`, in
+/// the unit of [`BlockRd`] (`1/256` pixel-SSE): what a bit of mode or
+/// partition syntax costs next to the token rate of [`block_rd`].
+pub(crate) fn mode_lambda(ac_q: i32) -> u64 {
+    let g_ref = gains()[1].iter().sum::<u64>() / 64;
+    let acq = ac_q as u64;
+    MODE_LAMBDA.0 * acq * acq * g_ref / MODE_LAMBDA.1
+}
+
 /// Measure [`BlockRd`] for the block whose forward-transform output is
 /// `orig` and whose quantised levels are `lvl` (both raster order).
 pub(crate) fn block_rd(

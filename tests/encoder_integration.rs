@@ -345,3 +345,131 @@ fn effort_levels_decode_and_are_deterministic() {
     p.options.insert("effort", "3");
     assert!(oxideav_vp9::make_encoder(&p).is_err(), "effort 3");
 }
+
+/// A frame wide enough for several tile columns, with motion and
+/// texture in every column.
+fn wide_frame(w: usize, h: usize, k: usize) -> Frame {
+    let f = |x: usize, y: usize, s: usize| {
+        let (x, y) = (x + 3 * k, y + k);
+        (((x * 3 + y * 5 + s) % 180) + ((x * y) & 15) * 2 + 20) as u8
+    };
+    let mut planes = Vec::new();
+    for (pw, ph, s) in [(w, h, 0usize), (w / 2, h / 2, 50), (w / 2, h / 2, 110)] {
+        let mut data = Vec::with_capacity(pw * ph);
+        for y in 0..ph {
+            for x in 0..pw {
+                data.push(f(x, y, s));
+            }
+        }
+        planes.push(VideoPlane { stride: pw, data });
+    }
+    Frame::Video(VideoFrame {
+        pts: Some(k as i64),
+        planes,
+    })
+}
+
+fn encode_wide(
+    w: usize,
+    h: usize,
+    opts: &[(&str, &str)],
+    ctx_threads: Option<usize>,
+) -> Vec<Vec<u8>> {
+    let mut p = CodecParameters::video(CodecId::new("vp9"));
+    p.width = Some(w as u32);
+    p.height = Some(h as u32);
+    p.pixel_format = Some(PixelFormat::Yuv420P);
+    for (k, v) in opts {
+        p.options.insert(*k, *v);
+    }
+    let mut enc = oxideav_vp9::make_encoder(&p).expect("encoder");
+    if let Some(t) = ctx_threads {
+        enc.set_execution_context(&oxideav_core::ExecutionContext::with_threads(t));
+    }
+    let mut out = Vec::new();
+    for k in 0..4 {
+        enc.send_frame(&wide_frame(w, h, k)).expect("send_frame");
+        out.push(enc.receive_packet().expect("packet").data);
+    }
+    out
+}
+
+/// The coded bytes are the same at every thread count — through the
+/// `threads` option and through `set_execution_context` — for the
+/// default tile layout and for explicit ones, and every layout decodes
+/// identically at a serial and a threaded decoder budget.
+#[test]
+fn threads_never_change_the_bytes() {
+    // 1344 pixels: 21 superblocks, two tile columns by default.
+    let (w, h) = (1344usize, 128usize);
+    let serial = encode_wide(w, h, &[("gop", "3")], None);
+    for t in ["2", "3", "8"] {
+        let threaded = encode_wide(w, h, &[("gop", "3"), ("threads", t)], None);
+        assert!(serial == threaded, "threads={t} changed the stream");
+    }
+    for t in [2usize, 5] {
+        let threaded = encode_wide(w, h, &[("gop", "3")], Some(t));
+        assert!(
+            serial == threaded,
+            "execution context threads={t} changed the stream"
+        );
+    }
+    // The tile layout is a stream property, not a threading one: one
+    // column codes a different (valid) stream, also thread-invariant.
+    let one = encode_wide(w, h, &[("gop", "3"), ("tile_columns", "0")], None);
+    assert!(one != serial, "two tile columns by default at this width");
+    let one_t = encode_wide(
+        w,
+        h,
+        &[("gop", "3"), ("tile_columns", "0"), ("threads", "4")],
+        None,
+    );
+    assert!(one == one_t);
+    let four = encode_wide(
+        w,
+        h,
+        &[("gop", "3"), ("tile_columns", "2"), ("threads", "4")],
+        None,
+    );
+    let four_s = encode_wide(w, h, &[("gop", "3"), ("tile_columns", "2")], None);
+    assert!(four == four_s);
+
+    // Every layout decodes, at the serial and a threaded decoder budget,
+    // to the same frames.
+    for stream in [&serial, &one, &four] {
+        let mut frames: Vec<Vec<Vec<u8>>> = Vec::new();
+        for budget in [1usize, 4] {
+            let mut dec = oxideav_vp9::make_decoder(&params()).expect("decoder");
+            dec.set_execution_context(&oxideav_core::ExecutionContext::with_threads(budget));
+            let mut out = Vec::new();
+            let take = |dec: &mut dyn Decoder, out: &mut Vec<Vec<u8>>| {
+                while let Ok(f) = dec.receive_frame() {
+                    if let Frame::Video(v) = f {
+                        out.push(v.planes.iter().flat_map(|p| p.data.clone()).collect());
+                    }
+                }
+            };
+            for (i, data) in stream.iter().enumerate() {
+                let pkt = Packet::new(0, TimeBase::new(1, 24), data.clone()).with_pts(i as i64);
+                dec.send_packet(&pkt).expect("send_packet");
+                take(dec.as_mut(), &mut out);
+            }
+            dec.flush().expect("flush");
+            take(dec.as_mut(), &mut out);
+            assert_eq!(out.len(), 4);
+            frames.push(out);
+        }
+        assert!(frames[0] == frames[1], "decoder budgets disagree");
+    }
+
+    // Out-of-range layouts are rejected: 448 pixels allow one column.
+    let mut p = params();
+    p.options.insert("tile_columns", "1");
+    assert!(
+        oxideav_vp9::make_encoder(&p).is_err(),
+        "64 px wide, 2 columns"
+    );
+    let mut p = params();
+    p.options.insert("tile_columns", "-2");
+    assert!(oxideav_vp9::make_encoder(&p).is_err());
+}

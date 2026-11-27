@@ -588,6 +588,18 @@ pub struct Vp9EncoderOptions {
     /// and, its block decisions not being rate-aware, larger on most
     /// content.
     pub reference_search: bool,
+    /// Worker threads of the lossy encoder (`0` / `1`, the default:
+    /// serial). The coded bytes are the same at every count. Threads
+    /// work on tile columns (see `tile_columns`), on the superblocks
+    /// of a keyframe's partition plan, and on the loop-filter level
+    /// search. [`Encoder::set_execution_context`] sets the same budget.
+    pub threads: u32,
+    /// §6.2.13 `tile_cols_log2` — the frame is coded as `1 <<
+    /// tile_columns` independently decodable columns. `-1` (the
+    /// default) chooses by width: one column below 768 pixels, two at
+    /// 1280, four at 1920, eight at 3840. The choice never depends on
+    /// `threads`.
+    pub tile_columns: i32,
 }
 
 impl Vp9EncoderOptions {
@@ -595,6 +607,20 @@ impl Vp9EncoderOptions {
     #[must_use]
     pub fn with_gop(mut self, v: u32) -> Self {
         self.gop = v;
+        self
+    }
+
+    /// Set `threads` (`0` / `1` = serial).
+    #[must_use]
+    pub fn with_threads(mut self, v: u32) -> Self {
+        self.threads = v;
+        self
+    }
+
+    /// Set `tile_columns` (`tile_cols_log2`; `-1` = by width).
+    #[must_use]
+    pub fn with_tile_columns(mut self, v: i32) -> Self {
+        self.tile_columns = v;
         self
     }
 
@@ -644,6 +670,8 @@ impl Default for Vp9EncoderOptions {
             time_base: String::new(),
             effort: 1,
             reference_search: false,
+            threads: 1,
+            tile_columns: -1,
         }
     }
 }
@@ -686,6 +714,18 @@ impl CodecOptionsStruct for Vp9EncoderOptions {
             default: OptionValue::Bool(false),
             help: "exhaustive reference search (the batch entry points' bytes); slower and larger than any effort",
         },
+        OptionField {
+            name: "threads",
+            kind: OptionKind::U32,
+            default: OptionValue::U32(1),
+            help: "worker threads (0 or 1 = serial); the output is byte-identical at every count",
+        },
+        OptionField {
+            name: "tile_columns",
+            kind: OptionKind::I32,
+            default: OptionValue::I32(-1),
+            help: "log2 of the number of tile columns; -1 = by width (2 at 1280, 4 at 1920)",
+        },
     ];
 
     fn apply(&mut self, key: &str, value: &OptionValue) -> CoreResult<()> {
@@ -696,6 +736,8 @@ impl CodecOptionsStruct for Vp9EncoderOptions {
             "time_base" => self.time_base = value.as_str()?.to_owned(),
             "effort" => self.effort = value.as_u32()?,
             "reference_search" => self.reference_search = value.as_bool()?,
+            "threads" => self.threads = value.as_u32()?,
+            "tile_columns" => self.tile_columns = value.as_i32()?,
             _ => unreachable!("guarded by SCHEMA"),
         }
         Ok(())
@@ -866,7 +908,21 @@ impl Vp9Encoder {
                     .with_tuning(if opts.reference_search {
                         EncTuning::EXHAUSTIVE
                     } else {
-                        EncTuning::for_effort(opts.effort)
+                        let (min, max) = crate::pixel_encoder::tile_cols_log2_bounds(width);
+                        let tile_cols_log2 = match opts.tile_columns {
+                            -1 => None,
+                            v if (i32::from(min)..=i32::from(max)).contains(&v) => Some(v as u8),
+                            _ => {
+                                return Err(CoreError::invalid(format!(
+                                    "vp9 encoder: tile_columns must be -1 or in {min}..={max} at width {width}"
+                                )));
+                            }
+                        };
+                        EncTuning {
+                            threads: (opts.threads as usize).max(1),
+                            tile_cols_log2,
+                            ..EncTuning::for_effort(opts.effort)
+                        }
                     }),
             ))
         };
@@ -1043,6 +1099,14 @@ impl Encoder for Vp9Encoder {
         // flushing only marks end-of-stream for the receive loop.
         self.flushed = true;
         Ok(())
+    }
+
+    fn set_execution_context(&mut self, ctx: &ExecutionContext) {
+        // The caller's threading budget; the coded bytes are the same
+        // at every budget (the lossless path is serial).
+        if let GopBackend::Lossy(enc) = &mut self.backend {
+            enc.set_threads(ctx.threads);
+        }
     }
 }
 

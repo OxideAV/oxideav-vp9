@@ -44,6 +44,18 @@ All notable changes to `oxideav-vp9` are recorded here.
   - **loop filter**: the level by a bracketing descent (eleven passes
     at most) instead of all 63 levels, eight sharpness values and
     sixty delta probes.
+- Encoder `threads` option (default serial) and
+  `Encoder::set_execution_context`: the coded bytes are identical at
+  every thread count. Threads work on tile columns (an inter frame's
+  leaves are planned and reconstructed per tile column, each column
+  independent of the others by §6.4.4 / §6.5), on the superblocks of a
+  keyframe's partition plan, and on the loop-filter level probes.
+  Measured on 10 frames of 1280x720 with a keyframe every 4:
+  0.240 → 0.137 s/frame at 4 threads; 1920x1080: 0.538 → 0.299.
+- Encoder `tile_columns` option (`tile_cols_log2`; default `-1` = by
+  width: one column below 768 pixels, two at 1280, four at 1920, eight
+  at 3840 — every column at least six superblocks wide). Two columns
+  cost +0.2 % bytes on a 1920x1080 pan.
 - Encoder `time_base` option (`"num/den"` seconds per `pts` tick) and
   `Vp9Encoder::time_base( )`.
 - `examples/encode_yuv.rs`: raw planar video → IVF through the

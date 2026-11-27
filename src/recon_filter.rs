@@ -380,43 +380,60 @@ pub(crate) fn elect_filter_level_bracket(
     vis_h: usize,
     ref_deltas: [i8; 4],
     mode_deltas: [i8; 2],
+    threads: usize,
 ) -> u8 {
     let ssx = hdr.color_config.subsampling_x;
     let ssy = hdr.color_config.subsampling_y;
     let arrays = FilterMiArrays::from_state(state);
-    let mut probe = recon.planes.clone();
-    let mut probe_sse = |level: u8| -> u64 {
+    // One probe: filter a copy of the reconstruction at `level`.
+    let probe_sse = |level: i32| -> u64 {
         let mut cand_hdr = *hdr;
-        cand_hdr.loop_filter.level = level;
+        cand_hdr.loop_filter.level = level as u8;
         let lvl_lookup = loop_filter_frame_init(
             &cand_hdr.loop_filter,
             &cand_hdr.segmentation,
             ref_deltas,
             mode_deltas,
         );
-        for (p, r) in probe.iter_mut().zip(&recon.planes) {
-            p.samples_mut().copy_from_slice(r.samples());
-        }
+        let mut probe = recon.planes.clone();
         run_filter(&mut probe, &arrays, state, &cand_hdr, &lvl_lookup);
         visible_sse(&probe, targets, vis_w, vis_h, ssx, ssy)
     };
+    // The two candidates of a step are independent probes: with a
+    // thread to spare they run side by side (the comparisons that
+    // follow are the same either way).
+    let max = MAX_LOOP_FILTER;
+    let probe_pair = |a: i32, b: i32| -> [Option<u64>; 2] {
+        let ok = |l: i32| (1..=max).contains(&l);
+        if threads > 1 && ok(a) && ok(b) {
+            std::thread::scope(|scope| {
+                let ha = scope.spawn(|| probe_sse(a));
+                let sb = probe_sse(b);
+                [Some(ha.join().expect("filter probe panicked")), Some(sb)]
+            })
+        } else {
+            [ok(a).then(|| probe_sse(a)), ok(b).then(|| probe_sse(b))]
+        }
+    };
 
     let base_sse = visible_sse(&recon.planes, targets, vis_w, vis_h, ssx, ssy);
-    let max = MAX_LOOP_FILTER;
     let mut centre = 32i32;
-    let mut centre_sse = probe_sse(centre as u8);
+    let mut centre_sse = probe_sse(centre);
     let mut step = 16i32;
     while step >= 1 {
-        for cand in [centre - step, centre + step] {
-            if (1..=max).contains(&cand) {
-                let sse = probe_sse(cand as u8);
-                // Ties keep the lower level (less filtering).
-                if sse < centre_sse || (sse == centre_sse && cand < centre) {
-                    centre_sse = sse;
-                    centre = cand;
-                }
+        let cands = [centre - step, centre + step];
+        let sses = probe_pair(cands[0], cands[1]);
+        let from = centre;
+        for (cand, sse) in cands.into_iter().zip(sses) {
+            // Ties keep the lower level (less filtering).
+            if let Some(sse) = sse
+                && (sse < centre_sse || (sse == centre_sse && cand < centre))
+            {
+                centre_sse = sse;
+                centre = cand;
             }
         }
+        let _ = from;
         step /= 2;
     }
     if centre_sse < base_sse {

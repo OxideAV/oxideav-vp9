@@ -256,7 +256,7 @@ mod tests {
     /// A smooth texture: three sinusoids with long, unrelated periods.
     fn tex(x: i32, y: i32) -> i32 {
         let (x, y) = (f64::from(x), f64::from(y));
-        (128.0 + 60.0 * (x / 9.0).sin() + 50.0 * (y / 7.0).cos() + 30.0 * ((x + y) / 13.0).sin())
+        (128.0 + 50.0 * (x / 9.0).sin() + 40.0 * (y / 7.0).cos() + 25.0 * ((x + y) / 13.0).sin())
             .round() as i32
     }
 

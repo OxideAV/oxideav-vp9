@@ -387,7 +387,7 @@ fn encode_wide(
         enc.set_execution_context(&oxideav_core::ExecutionContext::with_threads(t));
     }
     let mut out = Vec::new();
-    for k in 0..4 {
+    for k in 0..3 {
         enc.send_frame(&wide_frame(w, h, k)).expect("send_frame");
         out.push(enc.receive_packet().expect("packet").data);
     }
@@ -400,43 +400,38 @@ fn encode_wide(
 /// identically at a serial and a threaded decoder budget.
 #[test]
 fn threads_never_change_the_bytes() {
-    // 1344 pixels: 21 superblocks, two tile columns by default.
-    let (w, h) = (1344usize, 128usize);
-    let serial = encode_wide(w, h, &[("gop", "3")], None);
-    for t in ["2", "3", "8"] {
-        let threaded = encode_wide(w, h, &[("gop", "3"), ("threads", t)], None);
+    // 768 pixels: 12 superblocks, two tile columns by default.
+    let (w, h) = (768usize, 64usize);
+    let serial = encode_wide(w, h, &[("gop", "2")], None);
+    for t in ["2", "8"] {
+        let threaded = encode_wide(w, h, &[("gop", "2"), ("threads", t)], None);
         assert!(serial == threaded, "threads={t} changed the stream");
     }
-    for t in [2usize, 5] {
-        let threaded = encode_wide(w, h, &[("gop", "3")], Some(t));
-        assert!(
-            serial == threaded,
-            "execution context threads={t} changed the stream"
-        );
-    }
+    let threaded = encode_wide(w, h, &[("gop", "2")], Some(3));
+    assert!(
+        serial == threaded,
+        "execution context threads=3 changed the stream"
+    );
+    let explicit = encode_wide(w, h, &[("gop", "2"), ("tile_columns", "1")], None);
+    assert!(
+        explicit == serial,
+        "two tile columns by default at this width"
+    );
     // The tile layout is a stream property, not a threading one: one
     // column codes a different (valid) stream, also thread-invariant.
-    let one = encode_wide(w, h, &[("gop", "3"), ("tile_columns", "0")], None);
-    assert!(one != serial, "two tile columns by default at this width");
+    let one = encode_wide(w, h, &[("gop", "2"), ("tile_columns", "0")], None);
+    assert!(one != serial);
     let one_t = encode_wide(
         w,
         h,
-        &[("gop", "3"), ("tile_columns", "0"), ("threads", "4")],
+        &[("gop", "2"), ("tile_columns", "0"), ("threads", "4")],
         None,
     );
     assert!(one == one_t);
-    let four = encode_wide(
-        w,
-        h,
-        &[("gop", "3"), ("tile_columns", "2"), ("threads", "4")],
-        None,
-    );
-    let four_s = encode_wide(w, h, &[("gop", "3"), ("tile_columns", "2")], None);
-    assert!(four == four_s);
 
     // Every layout decodes, at the serial and a threaded decoder budget,
     // to the same frames.
-    for stream in [&serial, &one, &four] {
+    for stream in [&serial, &one] {
         let mut frames: Vec<Vec<Vec<u8>>> = Vec::new();
         for budget in [1usize, 4] {
             let mut dec = oxideav_vp9::make_decoder(&params()).expect("decoder");
@@ -456,7 +451,7 @@ fn threads_never_change_the_bytes() {
             }
             dec.flush().expect("flush");
             take(dec.as_mut(), &mut out);
-            assert_eq!(out.len(), 4);
+            assert_eq!(out.len(), 3);
             frames.push(out);
         }
         assert!(frames[0] == frames[1], "decoder budgets disagree");

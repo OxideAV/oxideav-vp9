@@ -6282,6 +6282,16 @@ impl LossyGopEncoder {
         ]
     }
 
+    /// Start a new GOP: the next [`Self::push`] codes a keyframe. The
+    /// keyframe path re-seeds every piece of chain state itself (both
+    /// reference slots, the motion field, the §7.2.8 delta baseline,
+    /// and — through the keyframe header — the §6.1.2 banks).
+    pub fn restart(&mut self) {
+        self.prev_recon = None;
+        self.golden = None;
+        self.prev_field = None;
+    }
+
     /// Encode the next frame of the GOP over MI-padded targets: the
     /// first call codes the keyframe, every later call a P-frame
     /// referencing the previous push's filtered reconstruction.
@@ -9003,6 +9013,12 @@ impl LosslessGopEncoder420 {
             prev_pixels: None,
             prev_field: None,
         })
+    }
+
+    /// Start a new GOP: the next [`Self::push`] codes a keyframe.
+    pub fn restart(&mut self) {
+        self.prev_pixels = None;
+        self.prev_field = None;
     }
 
     /// Encode the next frame of the lossless chain: the first call

@@ -6,6 +6,20 @@ All notable changes to `oxideav-vp9` are recorded here.
 
 ### Added
 
+- Registry / direct encoder: `gop` option (keyframe interval in frames;
+  `0`, the default, keeps the single leading keyframe),
+  `Vp9EncoderOptions::with_gop`, and `Vp9Encoder::force_keyframe( )`
+  for a keyframe on the next frame. Every keyframe restarts the
+  reference chain, the probability banks and the loop-filter delta
+  baseline, and exactly those packets carry `flags.keyframe`; a fresh
+  decoder started at any of them reproduces the full decode from that
+  frame on (pinned for the lossy and lossless paths). Measured on a
+  448x256 fractal zoom, 72 frames, q = 110: a 24-frame interval costs
+  +2.6 % bytes against the single-keyframe stream.
+- Encoder `time_base` option (`"num/den"` seconds per `pts` tick) and
+  `Vp9Encoder::time_base( )`.
+- `examples/encode_yuv.rs`: raw planar video → IVF through the
+  framework encoder, with options and a per-frame wall time.
 - `Default` on `Vp9DecodedFrame`; `with_<field>` setters on `Vp9EncoderOptions` and `Vp9DecodedFrame`.
 
 ### Changed
@@ -14,6 +28,18 @@ All notable changes to `oxideav-vp9` are recorded here.
 
 ### Fixed
 
+- Encoder packet timing: packets were stamped with a 1/1000 time base
+  while carrying the input `pts` unchanged, and had no duration — frame
+  counts 0, 1, 2 at 24 fps read as one millisecond apart. Packets are
+  now on the time base the `pts` are in — the frame period
+  (`frame_rate.den / frame_rate.num`) or the `time_base` option — with
+  `dts == pts` and a one-frame `duration`. Without a frame rate or a
+  `time_base` the unit is unknown: the base stays 1/1000 and no
+  duration is claimed.
+- Encoder option bag: keys in a foreign dotted namespace (`mkv.*`,
+  `mp4.*`, `avi.*`, ... — container track records a pipeline forwards)
+  no longer fail construction; `vp9.<name>` is the bare option
+  `<name>`; unknown bare / `vp9.` keys are still rejected.
 - Framework `Vp9Decoder` under a multi-thread budget, a frame failing
   while later frames are in flight: the packet being submitted when the
   failure surfaced was dropped instead of decoded (a keyframe right

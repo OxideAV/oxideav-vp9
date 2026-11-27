@@ -2596,72 +2596,11 @@ fn refine_leaf_mv_subpel(
     bit_depth: u32,
     scratch: &mut Plane,
 ) -> ([i32; 2], u64) {
-    use crate::partition::{NUM_8X8_BLOCKS_HIGH_LOOKUP, NUM_8X8_BLOCKS_WIDE_LOOKUP};
-
-    let num8x8w = u32::from(NUM_8X8_BLOCKS_WIDE_LOOKUP[mi_size as usize]);
-    let num8x8h = u32::from(NUM_8X8_BLOCKS_HIGH_LOOKUP[mi_size as usize]);
-    let base_x = (c * 8) as usize;
-    let base_y = (r * 8) as usize;
-    let maxx = (mi_cols * 8) as usize;
-    let maxy = (mi_rows * 8) as usize;
-    let region_w = (num8x8w * 8) as usize;
-    let region_h = (num8x8h * 8) as usize;
-
-    let (samples, stride) = reference[0];
     let sad_of = |mv: [i32; 2]| -> u64 {
-        let block_mvs = [[mv; 4], [[0i32; 2]; 4]];
-        let refs = RefPlanes {
-            list: [
-                Some(RefPlane {
-                    samples,
-                    stride,
-                    ref_frame_width: vis_w as i32,
-                    ref_frame_height: vis_h as i32,
-                    bands: None,
-                }),
-                None,
-            ],
-        };
-        let grid = BlockGrid {
-            mi_row: r as i32,
-            mi_col: c as i32,
-            mi_rows: mi_rows as i32,
-            mi_cols: mi_cols as i32,
-            mi_size,
-        };
-        let geom = ScaleGeom {
-            ref_frame_width: vis_w as i32,
-            ref_frame_height: vis_h as i32,
-            frame_width: vis_w as i32,
-            frame_height: vis_h as i32,
-            subsampling_x: false,
-            subsampling_y: false,
-        };
-        let args = InterPredArgs {
-            plane: 0,
-            x: base_x as i32,
-            y: base_y as i32,
-            w: region_w,
-            h: region_h,
-            block_idx: 0,
-            interp_filter: 0, // EIGHTTAP — what the leaf will code.
-            bit_depth,
-            is_compound: false,
-        };
-        predict_inter(
-            scratch, &args, &grid, &geom, &block_mvs, &refs, false, false,
-        );
-        let mut sad = 0u64;
-        for i in 0..region_h {
-            for j in 0..region_w {
-                let (x, y) = (base_x + j, base_y + i);
-                if x < maxx && y < maxy {
-                    let d = targets[0].get(x, y) - scratch.get(x, y);
-                    sad += d.unsigned_abs() as u64;
-                }
-            }
-        }
-        sad
+        leaf_mv_sad(
+            targets, reference, vis_w, vis_h, r, c, mi_size, mv, mi_cols, mi_rows, bit_depth,
+            scratch,
+        )
     };
 
     // Round 458: the descent revisits candidates — every move keeps up
@@ -3794,6 +3733,11 @@ fn leaf_mv_sad(
     sad
 }
 
+/// Whether the best candidate so far codes no coefficient at all.
+fn all_zero_here(best: &Option<(u64, u32, Vec<LeafTokenBlock>, bool, bool)>) -> bool {
+    best.as_ref().is_some_and(|b| b.3)
+}
+
 /// One quantized transform block of an inter leaf: `(plane, start_x,
 /// start_y, tx_size, tokens)` in §6.4.21 walk order.
 type LeafTokenBlock = (usize, u32, u32, u32, Vec<i64>);
@@ -3902,15 +3846,22 @@ fn select_inter_leaf_tx_rd(
                     if sx < maxx && sy < maxy {
                         let n0u = n0 as usize;
                         let mut block = vec![0i64; n0u * n0u];
-                        for i in 0..n0u {
-                            for j in 0..n0u {
-                                let t = targets[plane].get(sx as usize + j, sy as usize + i);
-                                let p = work[plane].get(sx as usize + j, sy as usize + i);
-                                block[i * n0u + j] = i64::from(t) - i64::from(p);
+                        let pw = targets[plane].width();
+                        let (ts, ps) = (targets[plane].samples(), work[plane].samples());
+                        for (i, out) in block.chunks_exact_mut(n0u).enumerate() {
+                            let at = (sy as usize + i) * pw + sx as usize;
+                            for ((o, &t), &p) in
+                                out.iter_mut().zip(&ts[at..at + n0u]).zip(&ps[at..at + n0u])
+                            {
+                                *o = i64::from(t) - i64::from(p);
                             }
                         }
                         // §6.4.25: inter blocks are DCT_DCT at every size.
-                        crate::fwd_transform::forward_dct_2d(&mut block, tx_sz + 2);
+                        if rd {
+                            crate::fwd_transform::forward_dct_2d_folded(&mut block, tx_sz + 2);
+                        } else {
+                            crate::fwd_transform::forward_dct_2d(&mut block, tx_sz + 2);
+                        }
                         let orig = (rdoq.is_some() || rd).then(|| block.clone());
                         crate::fwd_transform::quantize_block_tx(
                             &mut block, dc_q, ac_q, tx_sz, bit_depth,
@@ -3952,6 +3903,15 @@ fn select_inter_leaf_tx_rd(
         };
         if better {
             best = Some((cost, cand, blocks, all_zero, rd && uncoded <= cost));
+        }
+        // Rate-distortion mode stops descending once the residual
+        // quantises away entirely at this size (nothing smaller can
+        // cost less than nothing) or a smaller size has just cost more
+        // than the best so far (the cost is close to unimodal in the
+        // size: energy compaction falls off faster than the
+        // localisation gain grows).
+        if rd && (all_zero_here(&best) || !better) {
+            break;
         }
     }
     let (_, tx, blocks, all_zero, cheaper_uncoded) = best.expect("at least one tx candidate");

@@ -151,6 +151,77 @@ fn dct_cos_table(n: usize) -> &'static [f64] {
     }
 }
 
+/// Unscaled DCT-II sums `X[k] = Σ_i x[i] cos( (2i+1)kπ / 2N )` by
+/// **symmetric folding**: with `s[i] = x[i] + x[N-1-i]` and `d[i] =
+/// x[i] - x[N-1-i]`, the even outputs are the half-length DCT-II of
+/// `s` (the fold recurses) and the odd outputs are half-length inner
+/// products of `d` with the odd rows of the cosine table — a third of
+/// the multiplications of the full `N x N` product.
+fn dct_folded(x: &[f64], out: &mut [f64]) {
+    let n = x.len();
+    if n == 1 {
+        out[0] = x[0];
+        return;
+    }
+    let h = n / 2;
+    let mut s = [0.0f64; 16];
+    let mut d = [0.0f64; 16];
+    for i in 0..h {
+        s[i] = x[i] + x[n - 1 - i];
+        d[i] = x[i] - x[n - 1 - i];
+    }
+    let mut even = [0.0f64; 16];
+    dct_folded(&s[..h], &mut even[..h]);
+    let table = if n >= 4 { dct_cos_table(n) } else { &[][..] };
+    for m in 0..h {
+        out[2 * m] = even[m];
+        let k = 2 * m + 1;
+        out[k] = if n == 2 {
+            d[0] * std::f64::consts::FRAC_1_SQRT_2
+        } else {
+            let row = &table[k * n..k * n + h];
+            d[..h].iter().zip(row).map(|(&v, &c)| v * c).sum()
+        };
+    }
+}
+
+/// [`forward_dct_2d`] through [`dct_folded`]: the same transform (the
+/// same scaling and the same final rounding), evaluated in a different
+/// floating-point order — coefficients can differ from
+/// [`forward_dct_2d`] by one unit where the exact value sits on a
+/// rounding boundary, so callers whose bytes are pinned keep the
+/// direct form.
+pub(crate) fn forward_dct_2d_folded(block: &mut [i64], n: u32) {
+    let n0 = 1usize << n;
+    debug_assert_eq!(block.len(), n0 * n0, "block must be n0*n0");
+    let mut work = [0.0f64; 32 * 32];
+    let work = &mut work[..n0 * n0];
+    let pass = 2.0 / n0 as f64;
+    let mut line = [0.0f64; 32];
+    let mut out = [0.0f64; 32];
+    for r in 0..n0 {
+        for (l, &v) in line[..n0].iter_mut().zip(&block[r * n0..(r + 1) * n0]) {
+            *l = v as f64;
+        }
+        dct_folded(&line[..n0], &mut out[..n0]);
+        out[0] *= std::f64::consts::FRAC_1_SQRT_2;
+        for (w, &v) in work[r * n0..(r + 1) * n0].iter_mut().zip(&out[..n0]) {
+            *w = v * pass;
+        }
+    }
+    let gain = f64::from(1u32 << core::cmp::min(6, n + 2)) * pass;
+    for c in 0..n0 {
+        for r in 0..n0 {
+            line[r] = work[r * n0 + c];
+        }
+        dct_folded(&line[..n0], &mut out[..n0]);
+        out[0] *= std::f64::consts::FRAC_1_SQRT_2;
+        for r in 0..n0 {
+            block[r * n0 + c] = (out[r] * gain).round() as i64;
+        }
+    }
+}
+
 /// 1D forward counterpart of the §8.7.1.6 inverse ADST4.
 ///
 /// The integer inverse realises the inverse-DST-VII basis
@@ -399,6 +470,29 @@ pub(crate) fn quantize_block_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The folded DCT is the direct DCT up to the last rounding step.
+    #[test]
+    fn folded_dct_matches_the_direct_form() {
+        let mut seed = 12345u32;
+        for n in 2..=5u32 {
+            let n0 = 1usize << n;
+            for amp in [3i64, 255, 4095] {
+                let mut a: Vec<i64> = (0..n0 * n0)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        i64::from(seed >> 8) % (2 * amp + 1) - amp
+                    })
+                    .collect();
+                let mut b = a.clone();
+                forward_dct_2d(&mut a, n);
+                forward_dct_2d_folded(&mut b, n);
+                for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+                    assert!((x - y).abs() <= 1, "n {n} amp {amp} pos {i}: {x} vs {y}");
+                }
+            }
+        }
+    }
     use crate::idct::{DCT_DCT, inverse_transform_2d};
 
     /// Simulate the decoder's lossless reconstruction of a token block:

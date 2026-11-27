@@ -93,6 +93,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "encode_effort_ladder"
+path = "fuzz_targets/encode_effort_ladder.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 members = ["."]
 

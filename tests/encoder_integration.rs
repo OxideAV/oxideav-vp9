@@ -468,3 +468,111 @@ fn threads_never_change_the_bytes() {
     p.options.insert("tile_columns", "-2");
     assert!(oxideav_vp9::make_encoder(&p).is_err());
 }
+
+/// Seeded sweep over random geometries (1..=160 by 1..=96), the four
+/// 8-bit chroma layouts, efforts, quantizers, keyframe intervals and
+/// noisy shifted content: every stream decodes one frame per packet,
+/// carries the keyframe flag on exactly the coded keyframes, is
+/// byte-identical under a thread budget, and decodes from its last
+/// keyframe to the tail of the full decode.
+#[test]
+fn random_streams_roundtrip_at_every_effort() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for case in 0..16 {
+        let w = 1 + (next() % 160) as u32;
+        let h = 1 + (next() % 96) as u32;
+        let fmt = [
+            PixelFormat::Yuv420P,
+            PixelFormat::Yuv422P,
+            PixelFormat::Yuv440P,
+            PixelFormat::Yuv444P,
+        ][(next() % 4) as usize];
+        let effort = next() % 3;
+        let gop = next() % 4;
+        let q = 1 + next() % 255;
+        let n_frames = 2 + (next() % 3) as usize;
+        let noise = next() % 3 == 0;
+        let tag = format!("case {case}: {w}x{h} {fmt:?} effort {effort} gop {gop} q {q}");
+
+        let dims: Vec<(usize, usize)> = (0..3)
+            .map(|p| {
+                let (pw, ph) = fmt.plane_dimensions(p, w, h).expect("plane");
+                (pw as usize, ph as usize)
+            })
+            .collect();
+        let frames: Vec<Frame> = (0..n_frames)
+            .map(|k| {
+                let planes = dims
+                    .iter()
+                    .enumerate()
+                    .map(|(p, &(pw, ph))| {
+                        let mut data = Vec::with_capacity(pw * ph);
+                        for y in 0..ph {
+                            for x in 0..pw {
+                                let (x, y) = (x + 3 * k, y + 2 * k);
+                                let v = (x * 7 + y * 11 + p * 40) % 200 + ((x / 5) ^ (y / 3)) % 30;
+                                let n = if noise { (next() % 23) as usize } else { 0 };
+                                data.push((v + n) as u8);
+                            }
+                        }
+                        VideoPlane { stride: pw, data }
+                    })
+                    .collect();
+                Frame::Video(VideoFrame {
+                    pts: Some(k as i64),
+                    planes,
+                })
+            })
+            .collect();
+
+        let mut p = CodecParameters::video(CodecId::new("vp9"));
+        p.width = Some(w);
+        p.height = Some(h);
+        p.pixel_format = Some(fmt);
+        p.options.insert("q", q.to_string());
+        p.options.insert("effort", effort.to_string());
+        p.options.insert("gop", gop.to_string());
+        let run = |threads: usize| -> Vec<Packet> {
+            let mut enc = oxideav_vp9::make_encoder(&p).expect("encoder");
+            enc.set_execution_context(&oxideav_core::ExecutionContext::with_threads(threads));
+            frames
+                .iter()
+                .map(|f| {
+                    enc.send_frame(f).expect("send_frame");
+                    enc.receive_packet().expect("packet")
+                })
+                .collect()
+        };
+        let packets = run(1);
+        let threaded = run(3);
+        assert!(
+            packets.iter().zip(&threaded).all(|(a, b)| a.data == b.data),
+            "{tag}: threads changed the bytes"
+        );
+        let full = decode(&packets);
+        assert_eq!(full.len(), n_frames, "{tag}: one frame per packet");
+        let mut last_key = 0;
+        for (i, pkt) in packets.iter().enumerate() {
+            let coded_key = pkt.data[0] & 0x04 == 0;
+            assert_eq!(pkt.flags.keyframe, coded_key, "{tag}: packet {i} flag");
+            assert_eq!(
+                coded_key,
+                i == 0 || (gop > 0 && i as u64 % gop == 0),
+                "{tag}: packet {i} keyframe placement"
+            );
+            if coded_key {
+                last_key = i;
+            }
+        }
+        assert!(
+            decode(&packets[last_key..])[..] == full[last_key..],
+            "{tag}: decode from keyframe {last_key}"
+        );
+    }
+}

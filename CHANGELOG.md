@@ -62,6 +62,11 @@ All notable changes to `oxideav-vp9` are recorded here.
   cost +0.2 % bytes on a 1920x1080 pan.
 - Encoder `time_base` option (`"num/den"` seconds per `pts` tick) and
   `Vp9Encoder::time_base( )`.
+- Fuzz target `encode_effort_ladder` (framework encoder across
+  geometries, chroma layouts, efforts, quantizers and keyframe
+  intervals: must decode, thread-invariant bytes, every keyframe a
+  random access point) and the same oracle as a seeded 16-case
+  integration test.
 - `examples/encode_yuv.rs`: raw planar video → IVF through the
   framework encoder, with options and a per-frame wall time.
 - `Default` on `Vp9DecodedFrame`; `with_<field>` setters on `Vp9EncoderOptions` and `Vp9DecodedFrame`.

@@ -39,8 +39,8 @@ use crate::header::{ColorSpace, FrameType, parse_uncompressed_header};
 use crate::decode_frame::Vp9SequenceDecoder;
 use crate::frame_buf::FrameBuf;
 use crate::pixel_encoder::{
-    ChainModel, LosslessGopEncoder420, LossyFormat, LossyGopEncoder, padded_targets_from_u8,
-    padded_targets_from_u16,
+    ChainModel, EncTuning, LosslessGopEncoder420, LossyFormat, LossyGopEncoder,
+    padded_targets_from_u8, padded_targets_from_u16,
 };
 use crate::superframe::split_superframe;
 
@@ -546,8 +546,10 @@ impl Decoder for Vp9Decoder {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Vp9EncoderOptions {
-    /// §7.2.9 `base_q_idx` for every frame of the GOP (`1..=255`,
-    /// smaller = higher quality). Ignored when `lossless` is set.
+    /// §7.2.9 `base_q_idx` of the inter frames (`1..=255`, smaller =
+    /// higher quality); keyframes are coded at three quarters of it
+    /// (every later frame predicts from them). Ignored when `lossless`
+    /// is set.
     pub q: u32,
     /// Lossless encode (§7.2.9 `Lossless == 1`: `base_q_idx == 0` with
     /// zero deltas — the §8.7.2 WHT path). Requires 8-bit 4:2:0 input.
@@ -566,6 +568,26 @@ pub struct Vp9EncoderOptions {
     /// period. Empty (the default): one tick is one frame —
     /// `den/num` of `CodecParameters::frame_rate`.
     pub time_base: String,
+    /// Search effort of the lossy encoder, `0..=2` (default `1`);
+    /// higher is slower and smaller. Every level runs the
+    /// predictor-centred motion search over ±64 pixels, the top-down
+    /// rate-aware partition plan, and rate-distortion transform-size /
+    /// skip decisions:
+    ///
+    /// * `0` — no below-8x8 motion splits, one interpolation kernel
+    ///   (`EIGHTTAP`) for every block;
+    /// * `1` — below-8x8 splits and a per-block interpolation kernel
+    ///   election; the loop-filter level by a bracketing search;
+    /// * `2` — additionally elects the six loop-filter deltas.
+    pub effort: u32,
+    /// Code with the exhaustive reference search of the batch entry
+    /// points instead of the `effort` ladder: every vector of a ±8
+    /// pixel window per block, every loop-filter level, keyframes at
+    /// `q`. Byte-identical to [`crate::encode_vp9_lossy_sequence`] and
+    /// its format variants; several times slower than any `effort`
+    /// and, its block decisions not being rate-aware, larger on most
+    /// content.
+    pub reference_search: bool,
 }
 
 impl Vp9EncoderOptions {
@@ -573,6 +595,20 @@ impl Vp9EncoderOptions {
     #[must_use]
     pub fn with_gop(mut self, v: u32) -> Self {
         self.gop = v;
+        self
+    }
+
+    /// Set `reference_search`.
+    #[must_use]
+    pub fn with_reference_search(mut self, v: bool) -> Self {
+        self.reference_search = v;
+        self
+    }
+
+    /// Set `effort` (`0..=2`).
+    #[must_use]
+    pub fn with_effort(mut self, v: u32) -> Self {
+        self.effort = v;
         self
     }
 
@@ -606,6 +642,8 @@ impl Default for Vp9EncoderOptions {
             lossless: false,
             gop: 0,
             time_base: String::new(),
+            effort: 1,
+            reference_search: false,
         }
     }
 }
@@ -616,7 +654,7 @@ impl CodecOptionsStruct for Vp9EncoderOptions {
             name: "q",
             kind: OptionKind::U32,
             default: OptionValue::U32(110),
-            help: "quantizer index (base_q_idx) for every frame, 1..=255; smaller = higher quality",
+            help: "quantizer index (base_q_idx) of the inter frames, 1..=255; smaller = higher quality (keyframes use 3/4 of it)",
         },
         OptionField {
             name: "lossless",
@@ -636,6 +674,18 @@ impl CodecOptionsStruct for Vp9EncoderOptions {
             default: OptionValue::String(String::new()),
             help: "time base of the input pts as num/den seconds per tick; empty = one tick per frame (1 / frame_rate)",
         },
+        OptionField {
+            name: "effort",
+            kind: OptionKind::U32,
+            default: OptionValue::U32(1),
+            help: "search effort 0..=2: higher is slower and smaller",
+        },
+        OptionField {
+            name: "reference_search",
+            kind: OptionKind::Bool,
+            default: OptionValue::Bool(false),
+            help: "exhaustive reference search (the batch entry points' bytes); slower and larger than any effort",
+        },
     ];
 
     fn apply(&mut self, key: &str, value: &OptionValue) -> CoreResult<()> {
@@ -644,6 +694,8 @@ impl CodecOptionsStruct for Vp9EncoderOptions {
             "lossless" => self.lossless = value.as_bool()?,
             "gop" => self.gop = value.as_u32()?,
             "time_base" => self.time_base = value.as_str()?.to_owned(),
+            "effort" => self.effort = value.as_u32()?,
+            "reference_search" => self.reference_search = value.as_bool()?,
             _ => unreachable!("guarded by SCHEMA"),
         }
         Ok(())
@@ -759,6 +811,9 @@ impl Vp9Encoder {
         // VP9 decoder supports.
         let fmt = params.pixel_format.unwrap_or(PixelFormat::Yuv420P);
         let opts: Vp9EncoderOptions = parse_options(&own_options(&params.options))?;
+        if opts.effort > 2 {
+            return Err(CoreError::invalid("vp9 encoder: effort must be in 0..=2"));
+        }
 
         // Packet timing: input pts count frames unless the caller names
         // their unit, so the packet time base is the frame period —
@@ -807,7 +862,12 @@ impl Vp9Encoder {
             let lossy_fmt = LossyFormat::new(bit_depth, ssx, ssy).map_err(map_err)?;
             GopBackend::Lossy(Box::new(
                 LossyGopEncoder::new(width, height, q, lossy_fmt, ChainModel::Adaptive)
-                    .map_err(map_err)?,
+                    .map_err(map_err)?
+                    .with_tuning(if opts.reference_search {
+                        EncTuning::EXHAUSTIVE
+                    } else {
+                        EncTuning::for_effort(opts.effort)
+                    }),
             ))
         };
 

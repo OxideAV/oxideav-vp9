@@ -529,6 +529,7 @@ mod inter_block_writer;
 mod inter_mode_writer;
 #[allow(dead_code)]
 mod mode_writer;
+mod motion_search;
 mod mv;
 mod mv_ref;
 mod mv_writer;

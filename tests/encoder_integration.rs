@@ -299,3 +299,49 @@ fn foreign_namespaced_options_are_ignored() {
     p.options.insert("vp9.q", "0");
     assert!(oxideav_vp9::make_encoder(&p).is_err(), "vp9.q is validated");
 }
+
+/// The `effort` ladder and the reference search all produce streams
+/// the decoder accepts, deterministically; out-of-range efforts are
+/// rejected at construction.
+#[test]
+fn effort_levels_decode_and_are_deterministic() {
+    let mut sizes = Vec::new();
+    for opts in [
+        vec![("effort", "0")],
+        vec![("effort", "1")],
+        vec![("effort", "2")],
+        vec![("reference_search", "true")],
+        vec![],
+    ] {
+        let mut p = params();
+        for (k, v) in &opts {
+            p.options.insert(*k, *v);
+        }
+        let mut a = oxideav_vp9::make_encoder(&p).expect("encoder");
+        let mut b = oxideav_vp9::make_encoder(&p).expect("encoder");
+        let pa = encode(a.as_mut(), 5, |i| i as i64);
+        let pb = encode(b.as_mut(), 5, |i| i as i64);
+        for (x, y) in pa.iter().zip(&pb) {
+            assert!(x.data == y.data, "{opts:?}: not deterministic");
+        }
+        let frames = decode(&pa);
+        assert_eq!(frames.len(), 5, "{opts:?}");
+        // A lossy round trip of smooth content stays close to the
+        // source (mean absolute luma error well under ten levels).
+        for (i, f) in frames.iter().enumerate() {
+            let src = frame_420(i);
+            let err: u64 = f[..W * H]
+                .iter()
+                .zip(&src[..W * H])
+                .map(|(&d, &s)| u64::from(d.abs_diff(s)))
+                .sum();
+            assert!(err < 10 * (W * H) as u64, "{opts:?} frame {i}: error {err}");
+        }
+        sizes.push(pa.iter().map(|p| p.data.len()).sum::<usize>());
+    }
+    assert_eq!(sizes[1], sizes[4], "effort 1 is the default");
+
+    let mut p = params();
+    p.options.insert("effort", "3");
+    assert!(oxideav_vp9::make_encoder(&p).is_err(), "effort 3");
+}

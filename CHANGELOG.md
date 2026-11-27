@@ -16,6 +16,28 @@ All notable changes to `oxideav-vp9` are recorded here.
   frame on (pinned for the lossy and lossless paths). Measured on a
   448x256 fractal zoom, 72 frames, q = 110: a 24-frame interval costs
   +2.6 % bytes against the single-keyframe stream.
+- Encoder `effort` option (`0..=2`, default `1`) and
+  `reference_search` (the batch entry points' exhaustive search, byte
+  for byte), with `Vp9EncoderOptions::with_effort` /
+  `with_reference_search`. The ladder's lossy inter path is new:
+  - **motion search**: a predictor-centred pattern search over an
+    edge-extended reference grid (±64 pixels, unclamped row slices,
+    early SAD cut-off, candidates ranked by `SAD + lambda * bits`)
+    replaces the scan of all 289 vectors of a ±8 window;
+  - **partition plan**: decided top-down from 64x64 by comparing one
+    vector for the whole block against its four children plus their
+    syntax, so coherent motion codes one vector and noise no longer
+    fragments the tree into 8x8 leaves;
+  - **mode decision**: ZEROMV, both §6.5 predictors (NEARESTMV /
+    NEARMV — no vector bits) and the searched NEWMV are priced in
+    bits, the NEWMV by its difference from the predictor it is coded
+    against;
+  - **transform size and skip**: elected by distortion plus `lambda`
+    times estimated token bits instead of a non-zero count;
+  - **keyframes** at three quarters of `q`;
+  - **loop filter**: the level by a bracketing descent (eleven passes
+    at most) instead of all 63 levels, eight sharpness values and
+    sixty delta probes.
 - Encoder `time_base` option (`"num/den"` seconds per `pts` tick) and
   `Vp9Encoder::time_base( )`.
 - `examples/encode_yuv.rs`: raw planar video → IVF through the
@@ -23,6 +45,18 @@ All notable changes to `oxideav-vp9` are recorded here.
 - `Default` on `Vp9DecodedFrame`; `with_<field>` setters on `Vp9EncoderOptions` and `Vp9DecodedFrame`.
 
 ### Changed
+
+- The framework encoder's default lossy stream changed (see the
+  `effort` ladder under Added): on 448x256 clips at q 60..180 it is
+  **6–8x faster** (0.158 → 0.022 s/frame on a 24-frame fractal zoom at
+  q = 110, one thread) and **BD-rate −32 %** on average against the
+  previous output (fractal zoom −26 %, synthetic test pattern +6 %,
+  two textured pans with noise −57 % / −51 %; PSNR against the
+  source measured with a black-box decoder). `reference_search=true`
+  restores the previous bytes.
+- A frame's loop-filter header re-assembly rewrites the decisions of
+  the first encode instead of searching the frame a second time
+  (byte-identical; 1.75x on the reference search).
 
 - API hygiene: `Error`, `Vp9EncoderOptions` and `Vp9DecodedFrame` are now `#[non_exhaustive]`. The §6/§7 syntax and loop-filter internals were already `#[doc(hidden)]`.
 

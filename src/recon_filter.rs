@@ -363,6 +363,69 @@ pub(crate) fn elect_filter_params_at(
     (best_level, best_sharpness)
 }
 
+/// Elect the frame `loop_filter_level` by a **bracketing descent**:
+/// the visible-extent error is close to unimodal in the level, so
+/// instead of probing all 63 the search starts with levels 16 / 32 /
+/// 48 and halves the step around the best one (16, 8, 4, 2, 1) — at
+/// most eleven §8.8 passes. Level 0 (no filter, §8.1 step 2) is the
+/// baseline every candidate must strictly beat. Sharpness is the
+/// header's.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn elect_filter_level_bracket(
+    recon: &ReconState,
+    state: &Vp9FrameState,
+    hdr: &Vp9FrameHeader,
+    targets: &[Plane; 3],
+    vis_w: usize,
+    vis_h: usize,
+    ref_deltas: [i8; 4],
+    mode_deltas: [i8; 2],
+) -> u8 {
+    let ssx = hdr.color_config.subsampling_x;
+    let ssy = hdr.color_config.subsampling_y;
+    let arrays = FilterMiArrays::from_state(state);
+    let mut probe = recon.planes.clone();
+    let mut probe_sse = |level: u8| -> u64 {
+        let mut cand_hdr = *hdr;
+        cand_hdr.loop_filter.level = level;
+        let lvl_lookup = loop_filter_frame_init(
+            &cand_hdr.loop_filter,
+            &cand_hdr.segmentation,
+            ref_deltas,
+            mode_deltas,
+        );
+        for (p, r) in probe.iter_mut().zip(&recon.planes) {
+            p.samples_mut().copy_from_slice(r.samples());
+        }
+        run_filter(&mut probe, &arrays, state, &cand_hdr, &lvl_lookup);
+        visible_sse(&probe, targets, vis_w, vis_h, ssx, ssy)
+    };
+
+    let base_sse = visible_sse(&recon.planes, targets, vis_w, vis_h, ssx, ssy);
+    let max = MAX_LOOP_FILTER;
+    let mut centre = 32i32;
+    let mut centre_sse = probe_sse(centre as u8);
+    let mut step = 16i32;
+    while step >= 1 {
+        for cand in [centre - step, centre + step] {
+            if (1..=max).contains(&cand) {
+                let sse = probe_sse(cand as u8);
+                // Ties keep the lower level (less filtering).
+                if sse < centre_sse || (sse == centre_sse && cand < centre) {
+                    centre_sse = sse;
+                    centre = cand;
+                }
+            }
+        }
+        step /= 2;
+    }
+    if centre_sse < base_sse {
+        centre as u8
+    } else {
+        0
+    }
+}
+
 /// Per-delta candidate values the §6.2.8 delta election probes on each
 /// axis — a coarse-to-fine ladder over the s(6)-codeable `-63..=63`
 /// range keeping the search bounded (6 axes x ≤11 probes of a full

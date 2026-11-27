@@ -70,6 +70,10 @@ fn vp9_params(w: u32, h: u32, fmt: PixelFormat) -> CodecParameters {
     p.width = Some(w);
     p.height = Some(h);
     p.pixel_format = Some(fmt);
+    // The byte pins below compare against the batch entry points,
+    // which code with the exhaustive reference search; the default
+    // `effort` ladder is covered by `tests/encoder_integration.rs`.
+    p.options.insert("reference_search", "true");
     p
 }
 

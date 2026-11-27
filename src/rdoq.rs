@@ -49,6 +49,14 @@ use crate::tokens::{
 /// quantiser step per bit: `lambda = LAMBDA.0 / LAMBDA.1 × qstep_px²`.
 pub(crate) const LAMBDA: (u64, u64) = (1, 16);
 
+/// Lagrange multiplier of the block-level decisions ([`block_rd`]:
+/// transform size, coding against skipping), same unit as [`LAMBDA`].
+/// Larger than the per-coefficient one: a block decision also sets
+/// what every later frame predicts from, and measured over the test
+/// clips (fractal zoom, synthetic patterns, two textured pans) 3/16
+/// gave the lowest rate at equal quality of 1/64 .. 1/3.
+pub(crate) const MODE_LAMBDA: (u64, u64) = (3, 16);
+
 /// `-256 log2( p / 256 )` in 1/256 bit (the entropy model's table,
 /// shared so the two elections agree on what a bit costs).
 fn cost_of(bit: u32, p: u8) -> u32 {
@@ -197,6 +205,70 @@ fn extra_bits_cost(token: u32, mag: u32, bit_depth: u32) -> u64 {
         cost += u64::from(cost_of(bit, p));
     }
     cost
+}
+
+/// Rate-distortion terms of one quantised `DCT_DCT` block, for
+/// comparing ways of coding the same residual (transform sizes, coding
+/// against skipping). All three are in `1/256` pixel-SSE units:
+///
+/// * `coded` — distortion left by the levels `lvl`;
+/// * `zeroed` — distortion if every level were zero (the residual's
+///   own energy);
+/// * `rate` — `lambda` times an estimate of the block's token bits:
+///   one end-of-block flag, one bit per zero inside the coded run, and
+///   `3 + 2 * bit_length( |level| )` bits per non-zero level, at
+///   [`MODE_LAMBDA`].
+pub(crate) struct BlockRd {
+    pub coded: u64,
+    pub zeroed: u64,
+    pub rate: u64,
+}
+
+/// Measure [`BlockRd`] for the block whose forward-transform output is
+/// `orig` and whose quantised levels are `lvl` (both raster order).
+pub(crate) fn block_rd(
+    orig: &[i64],
+    lvl: &[i64],
+    plane: usize,
+    tx_sz: u32,
+    dc_q: i32,
+    ac_q: i32,
+) -> BlockRd {
+    let tx = tx_sz as usize;
+    let n = orig.len();
+    let dd: i64 = if tx_sz == 3 { 2 } else { 1 };
+    let g = gains();
+    let g_mean = g[tx].iter().sum::<u64>() / n as u64;
+    let g_ref = g[1].iter().sum::<u64>() / 64;
+    let mut coded = 0u128;
+    let mut zeroed = 0u128;
+    for (pos, (&o, &l)) in orig.iter().zip(lvl).enumerate() {
+        let q = i64::from(if pos == 0 { dc_q } else { ac_q });
+        let c = o.abs() * dd;
+        let e = c - l.abs() * q;
+        coded += (e as i128 * e as i128) as u128;
+        zeroed += (c as i128 * c as i128) as u128;
+    }
+    let scale = |d: u128| (d * u128::from(g_mean) / (dd * dd) as u128) as u64;
+    let scan = get_scan(plane, tx_sz, DCT_DCT);
+    let mut bits = 1u64;
+    let mut zeros = 0u64;
+    for &p in scan.iter() {
+        let m = lvl[p as usize].unsigned_abs();
+        if m == 0 {
+            zeros += 1;
+        } else {
+            bits += zeros + 3 + 2 * u64::from(64 - m.leading_zeros());
+            zeros = 0;
+        }
+    }
+    let acq = ac_q as u64;
+    let lambda = MODE_LAMBDA.0 * acq * acq * g_ref / MODE_LAMBDA.1;
+    BlockRd {
+        coded: scale(coded),
+        zeroed: scale(zeroed),
+        rate: bits * lambda,
+    }
 }
 
 /// One transform block's election inputs.

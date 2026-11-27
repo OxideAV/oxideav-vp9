@@ -563,7 +563,7 @@ fn random_streams_roundtrip_at_every_effort() {
             assert_eq!(pkt.flags.keyframe, coded_key, "{tag}: packet {i} flag");
             assert_eq!(
                 coded_key,
-                i == 0 || (gop > 0 && i as u64 % gop == 0),
+                i == 0 || (gop > 0 && (i as u64).is_multiple_of(gop)),
                 "{tag}: packet {i} keyframe placement"
             );
             if coded_key {

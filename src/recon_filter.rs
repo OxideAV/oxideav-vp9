@@ -366,8 +366,8 @@ pub(crate) fn elect_filter_params_at(
 /// Elect the frame `loop_filter_level` by a **bracketing descent**:
 /// the visible-extent error is close to unimodal in the level, so
 /// instead of probing all 63 the search starts with levels 16 / 32 /
-/// 48 and halves the step around the best one (16, 8, 4, 2, 1) — at
-/// most eleven §8.8 passes. Level 0 (no filter, §8.1 step 2) is the
+/// 48 and halves the step around the best one (16, 8, 4, 2, 1 — or
+/// only down to `last_step`) — at most eleven §8.8 passes. Level 0 (no filter, §8.1 step 2) is the
 /// baseline every candidate must strictly beat. Sharpness is the
 /// header's.
 #[allow(clippy::too_many_arguments)]
@@ -381,6 +381,7 @@ pub(crate) fn elect_filter_level_bracket(
     ref_deltas: [i8; 4],
     mode_deltas: [i8; 2],
     threads: usize,
+    last_step: i32,
 ) -> u8 {
     let ssx = hdr.color_config.subsampling_x;
     let ssy = hdr.color_config.subsampling_y;
@@ -420,10 +421,9 @@ pub(crate) fn elect_filter_level_bracket(
     let mut centre = 32i32;
     let mut centre_sse = probe_sse(centre);
     let mut step = 16i32;
-    while step >= 1 {
+    while step >= last_step {
         let cands = [centre - step, centre + step];
         let sses = probe_pair(cands[0], cands[1]);
-        let from = centre;
         for (cand, sse) in cands.into_iter().zip(sses) {
             // Ties keep the lower level (less filtering).
             if let Some(sse) = sse
@@ -433,7 +433,6 @@ pub(crate) fn elect_filter_level_bracket(
                 centre = cand;
             }
         }
-        let _ = from;
         step /= 2;
     }
     if centre_sse < base_sse {

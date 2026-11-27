@@ -4096,13 +4096,14 @@ fn select_inter_leaf_tx(
 ) -> (u32, Vec<LeafTokenBlock>, bool) {
     let (tx, blocks, all_zero, _) = select_inter_leaf_tx_rd(
         targets, work, r, c, mi_size, mi_cols, mi_rows, ssx, ssy, bit_depth, seg, quant,
-        segment_id, rdoq, false,
+        segment_id, rdoq, None,
     );
     (tx, blocks, all_zero)
 }
 
-/// [`select_inter_leaf_tx`] with a choice of cost. `rd == false` is
-/// the non-zero-token count above. `rd == true` costs every candidate
+/// [`select_inter_leaf_tx`] with a choice of cost. `rd == None` is
+/// the non-zero-token count above. `rd == Some( search )` walks the
+/// sizes as the [`TxSearch`] says and costs every candidate
 /// as distortion plus `lambda` times estimated token bits
 /// ([`crate::rdoq::block_rd`]) — a large transform that smears a
 /// localised residual over coefficients the quantiser then drops pays
@@ -4125,7 +4126,7 @@ fn select_inter_leaf_tx_rd(
     quant: &QuantizationParams,
     segment_id: usize,
     rdoq: Option<&crate::rdoq::RdoqModel>,
-    rd: bool,
+    rd: Option<TxSearch>,
 ) -> (u32, Vec<LeafTokenBlock>, bool, bool) {
     use crate::partition::NUM_8X8_BLOCKS_WIDE_LOOKUP;
     use crate::residual::MAX_TXSIZE_LOOKUP;
@@ -4180,12 +4181,12 @@ fn select_inter_leaf_tx_rd(
                             }
                         }
                         // §6.4.25: inter blocks are DCT_DCT at every size.
-                        if rd {
+                        if rd.is_some() {
                             crate::fwd_transform::forward_dct_2d_folded(&mut block, tx_sz + 2);
                         } else {
                             crate::fwd_transform::forward_dct_2d(&mut block, tx_sz + 2);
                         }
-                        let orig = (rdoq.is_some() || rd).then(|| block.clone());
+                        let orig = (rdoq.is_some() || rd.is_some()).then(|| block.clone());
                         crate::fwd_transform::quantize_block_tx(
                             &mut block, dc_q, ac_q, tx_sz, bit_depth,
                         );
@@ -4206,7 +4207,7 @@ fn select_inter_leaf_tx_rd(
                         }
                         let nonzero = block.iter().filter(|&&v| v != 0).count() as u64;
                         all_zero &= nonzero == 0;
-                        if let (true, Some(orig)) = (rd, orig.as_deref()) {
+                        if let (true, Some(orig)) = (rd.is_some(), orig.as_deref()) {
                             let b = crate::rdoq::block_rd(orig, &block, plane, tx_sz, dc_q, ac_q);
                             cost += b.coded + b.rate;
                             uncoded += b.zeroed;
@@ -4225,15 +4226,26 @@ fn select_inter_leaf_tx_rd(
             Some((bc, ..)) => cost < *bc,
         };
         if better {
-            best = Some((cost, cand, blocks, all_zero, rd && uncoded <= cost));
+            best = Some((
+                cost,
+                cand,
+                blocks,
+                all_zero,
+                rd.is_some() && uncoded <= cost,
+            ));
         }
         // Rate-distortion mode stops descending once the residual
         // quantises away entirely at this size (nothing smaller can
-        // cost less than nothing) or a smaller size has just cost more
-        // than the best so far (the cost is close to unimodal in the
-        // size: energy compaction falls off faster than the
-        // localisation gain grows).
-        if rd && (all_zero_here(&best) || !better) {
+        // cost less than nothing), and — unless every size is to be
+        // tried — once a smaller size has cost more than the best so
+        // far (the cost is close to unimodal in the size: energy
+        // compaction falls off faster than the localisation gain
+        // grows) or the two largest have been tried.
+        if let Some(search) = rd
+            && (all_zero_here(&best)
+                || (!better && search != TxSearch::All)
+                || (search == TxSearch::TwoLargest && cand + 1 == max_tx))
+        {
             break;
         }
     }
@@ -4809,6 +4821,8 @@ pub(crate) struct EncTuning {
     pub pattern_range: i32,
     /// §8.8 loop-filter parameter election.
     pub lf: LfSearch,
+    /// Transform-size election of the rate-aware path.
+    pub tx_search: TxSearch,
     /// Probe below-8x8 splits (per-quadrant vectors).
     pub sub8x8: bool,
     /// Code `interpolation_filter = SWITCHABLE` and elect the kernel
@@ -4858,6 +4872,18 @@ pub(crate) fn auto_tile_cols_log2(width: u32) -> u8 {
     k
 }
 
+/// Which transform sizes a leaf's rate-distortion election tries,
+/// from the largest its block size allows downward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TxSearch {
+    /// The two largest.
+    TwoLargest,
+    /// Downward until a size costs more than the best so far.
+    Descent,
+    /// Every size.
+    All,
+}
+
 /// The loop-filter parameter election a frame runs (every probe is a
 /// full §8.8 pass over a copy of the reconstruction).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4865,6 +4891,9 @@ pub(crate) enum LfSearch {
     /// Every level 1..=63, every sharpness at the winner, then the six
     /// §6.2.8 delta axes by coordinate descent.
     Exhaustive,
+    /// [`LfSearch::Level`] stopped at a step of four levels (seven
+    /// passes).
+    CoarseLevel,
     /// A bracketing descent over the level (the error is close to
     /// unimodal in it), sharpness and deltas left at their persistent
     /// values.
@@ -4885,6 +4914,7 @@ impl EncTuning {
         pattern_search: false,
         pattern_range: PFRAME_SEARCH_RANGE,
         lf: LfSearch::Exhaustive,
+        tx_search: TxSearch::All,
         sub8x8: true,
         interp_election: true,
         key_q_scale: (1, 1),
@@ -4907,6 +4937,7 @@ impl EncTuning {
             pattern_search: true,
             pattern_range: 64,
             lf: LfSearch::Level,
+            tx_search: TxSearch::Descent,
             sub8x8: true,
             interp_election: true,
             key_q_scale: (3, 4),
@@ -4916,6 +4947,8 @@ impl EncTuning {
         };
         match effort {
             0 => Self {
+                lf: LfSearch::CoarseLevel,
+                tx_search: TxSearch::TwoLargest,
                 sub8x8: false,
                 interp_election: false,
                 ..base
@@ -4923,6 +4956,7 @@ impl EncTuning {
             1 => base,
             _ => Self {
                 lf: LfSearch::LevelAndDeltas,
+                tx_search: TxSearch::All,
                 ..base
             },
         }
@@ -5912,7 +5946,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                     &quant,
                     usize::from(leaf_seg),
                     rdoq_model.as_ref(),
-                    pattern,
+                    pattern.then_some(tuning.tx_search),
                 );
                 let mut skip = all_zero || cheaper_uncoded;
                 let bd8 = hdr.color_config.bit_depth;
@@ -7134,6 +7168,7 @@ fn finish_frame_with_filter_bracket(
     vis_h: usize,
     persist: &mut LfDeltaState,
     deltas: bool,
+    coarse: bool,
     threads: usize,
     re_encode: impl FnOnce(
         &Vp9FrameHeader,
@@ -7154,6 +7189,7 @@ fn finish_frame_with_filter_bracket(
         persist.ref_deltas,
         persist.mode_deltas,
         threads,
+        if coarse { 4 } else { 1 },
     );
     if level == 0 {
         return Ok((bytes0, recon0));
@@ -7708,6 +7744,7 @@ impl LossyGopEncoder {
                     h,
                     &mut fresh,
                     false,
+                    self.tuning.lf == LfSearch::CoarseLevel,
                     self.tuning.threads,
                     encode_kf,
                 )?
@@ -7848,6 +7885,7 @@ impl LossyGopEncoder {
                 h,
                 &mut self.lf_persist,
                 tuning.lf == LfSearch::LevelAndDeltas,
+                tuning.lf == LfSearch::CoarseLevel,
                 tuning.threads,
                 re_encode,
             )?

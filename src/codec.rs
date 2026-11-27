@@ -575,10 +575,12 @@ pub struct Vp9EncoderOptions {
     /// skip decisions:
     ///
     /// * `0` — no below-8x8 motion splits, one interpolation kernel
-    ///   (`EIGHTTAP`) for every block;
-    /// * `1` — below-8x8 splits and a per-block interpolation kernel
-    ///   election; the loop-filter level by a bracketing search;
-    /// * `2` — additionally elects the six loop-filter deltas.
+    ///   (`EIGHTTAP`) for every block, the two largest transform sizes
+    ///   per block, the loop-filter level to within four;
+    /// * `1` — below-8x8 splits, a per-block interpolation kernel
+    ///   election, transform sizes tried downward while they improve,
+    ///   the exact loop-filter level by a bracketing search;
+    /// * `2` — every transform size, and the six loop-filter deltas.
     pub effort: u32,
     /// Code with the exhaustive reference search of the batch entry
     /// points instead of the `effort` ladder: every vector of a ±8

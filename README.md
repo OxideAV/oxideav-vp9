@@ -594,6 +594,131 @@ prediction sees the decoder's exact state. Public entry points:
   quality-vs-budget, chain-framing headers, and end-to-end
   decodability are pinned.
 
+### Framework encoder: options and measured results (round 495)
+
+[`Vp9Encoder`] (registry id `"vp9"`, or [`make_encoder`] directly) takes
+`width` / `height` / `pixel_format` / `frame_rate` from
+`CodecParameters` and these options (`CodecParameters::options`, or the
+typed [`Vp9EncoderOptions`] builders):
+
+| option | default | meaning |
+|---|---|---|
+| `q` | `110` | `base_q_idx` of the inter frames, `1..=255` (smaller = better); keyframes code at 3/4 of it |
+| `lossless` | `false` | lossless stream (8-bit 4:2:0 input) |
+| `gop` | `0` | keyframe every `gop` frames; `0` = only the first frame. `Vp9Encoder::force_keyframe( )` requests one for the next frame |
+| `effort` | `1` | `0..=2`, see the ladder below |
+| `threads` | `1` | worker threads; the bytes are identical at every count. `Encoder::set_execution_context` sets the same budget |
+| `tile_columns` | `-1` | `tile_cols_log2`; `-1` = by width (1 column below 768 px, 2 at 1280, 4 at 1920, 8 at 3840) |
+| `time_base` | empty | `"num/den"` seconds per `pts` tick when `pts` are not frame counts |
+| `reference_search` | `false` | the exhaustive search of the batch entry points, byte-identical to [`encode_vp9_lossy_sequence`] and its format variants |
+
+Keys in a foreign dotted namespace (`mkv.*`, `mp4.*`, `avi.*`, ... — the
+container track records a pipeline forwards) are ignored; `vp9.<name>`
+is the bare option; an unknown bare or `vp9.` key is an error.
+
+**Packets.** One packet per frame, in display order, `dts == pts`.
+The packet time base is the one the input `pts` are in: the frame
+period `frame_rate.den / frame_rate.num` (so frame counts 0, 1, 2 at
+24 fps are 1/24 s apart), or the `time_base` option; `duration` is one
+frame. Without a frame rate or a `time_base` the unit is unknown — the
+base stays 1/1000 and no duration is claimed. `flags.keyframe` is set
+on exactly the keyframes; each restarts the reference chain, the
+probability banks and the loop-filter deltas, so a decoder can start at
+any of them.
+
+**What the ladder does.** Every level: integer motion by a
+predictor-centred pattern search over ±64 pixels (candidates from the
+already-searched neighbours and the previous frame's field, ranked by
+`SAD + lambda * bits`); the partition tree decided top-down from 64x64
+(one vector for the block against its four children plus their
+syntax); ZEROMV / NEARESTMV / NEARMV / NEWMV priced in bits; transform
+size and skip by distortion plus `lambda` times estimated token bits;
+keyframes planned by the same rate-distortion comparison; the
+loop-filter level by a bracketing search.
+
+| effort | adds / removes |
+|---|---|
+| `0` | no below-8x8 motion splits, `EIGHTTAP` only, the two largest transform sizes per block, loop-filter level to within four |
+| `1` | below-8x8 splits, per-block interpolation-kernel election, transform sizes tried downward while they improve, exact loop-filter level |
+| `2` | every transform size, the six loop-filter deltas |
+
+**Measured** (one thread unless stated; Apple-silicon development
+machine under load; method: `examples/encode_yuv` → IVF, PSNR of the
+stream decoded by a black-box decoder against the source with
+`ffmpeg -lavfi psnr`; BD-rate over q = 60 / 100 / 140 / 180 by
+piecewise-linear interpolation of log-rate over the common PSNR range;
+"before" is this crate's encoder at the start of the round, whose
+bytes `reference_search=true` still produces; the black-box encoder is
+`ffmpeg -c:v libvpx-vp9 -deadline good -cpu-used 1 -threads 1 -b:v 0
+-crf 20/30/40/50 -g 9999`). Clips: `mandelbrot` and `testsrc2` from
+`ffmpeg -f lavfi`, and two textured clips with temporal noise (a
+sub-pixel pan and a slow rotation with a brightness ramp).
+
+The clip of the original report — 448x256 `mandelbrot`, 24 frames,
+q = 110:
+
+| | bytes | PSNR | s / frame |
+|---|---|---|---|
+| before | 106 502 | 41.29 dB | 0.158 |
+| now, effort 1 | 77 117 | 41.47 dB | 0.015–0.017 |
+| black-box encoder at that PSNR | ≈ 57 000 | 41.5 dB | 0.014 |
+
+448x256, 24 frames, BD-rate against "before" (negative = smaller at
+equal PSNR) and encode time per frame over the four quantizers:
+
+| clip | effort 0 | effort 1 | effort 2 | black-box vs effort 1 |
+|---|---|---|---|---|
+| mandelbrot | −28.7 %, 10–19 ms | −37.7 %, 11–21 ms | −37.6 %, 23–37 ms | −26 % |
+| testsrc2 | −1.4 %, 11–15 ms | −13.2 %, 12–16 ms | −13.8 %, 23–26 ms | −37 % |
+| pan | −54.1 %, 11–18 ms | −55.3 %, 12–20 ms | −55.5 %, 20–33 ms | −17 % |
+| rotation | −48.6 %, 14–20 ms | −46.2 %, 16–23 ms | −46.6 %, 29–35 ms | −34 % |
+| mean | −33.2 % | −38.1 % | −38.4 % | −29 % |
+
+"Before" took 84–120 ms per frame on these clips *after* this round's
+byte-identical replay speed-up, 125–163 ms before it. The black-box
+encoder needs 7–22 ms per frame here.
+
+1280x720, 10 frames (two tile columns), effort 1:
+
+| clip | BD-rate vs before | ms / frame, 1 thread | 4 threads | black-box vs effort 1 |
+|---|---|---|---|---|
+| mandelbrot | −51.2 % | 74–119 | 57–81 | −26 % |
+| pan | −26.2 % | 102–138 | 60–93 | −6 % |
+| rotation | −37.9 % | 124–197 | 77–121 | −16 % |
+
+("before" at this size: 660–1000 ms per frame; the black-box encoder
+46–155 ms.) 1920x1080, 6 frames with a keyframe every 4: 0.538 s per
+frame on one thread, 0.299 on four. A keyframe costs about five inter
+frames of encode time (its plan tries every block size).
+
+A keyframe every 24 frames instead of only the first costs **+1.5 %**
+bytes on 72 frames of the fractal zoom at q = 110 (353 151 against
+347 829 bytes, +0.14 dB).
+
+**Live matrix (this round).** Ours → a black-box decoder: 996 streams
+— all twelve pixel formats, sizes 1x1 / 2x2 / 8x8 / 16x16 / 17x33 /
+64x64 / 65x65 / 66x130 / 130x70 / 200x96 / 448x256 / 1344x72 /
+2048x64, q 1 … 255, lossless, `gop` 1 … 5, every effort, the
+reference search, tile layouts, 1–8 threads — every one decodes to
+exactly this crate's own decode (and, lossless, to the source):
+996 / 996. Foreign → ours: 448 streams written by the black-box
+encoder (eleven pixel formats including 4:4:0, 10/12-bit and RGB;
+lossless; good / realtime deadlines; alt-ref with lag; error-resilient;
+frame-parallel; three AQ modes; screen content; up to 8x2 tiles with
+row threading; keyframe intervals) decode — serially and on four
+threads — to exactly the black-box decoder's output: 448 / 448.
+Reference scaling inside one stream could not be produced with the
+black-box tool on this machine; it stays covered by the staged
+`scaled-reference` and `resized-encoded-gop` fixtures.
+
+**What the encoder still lacks** against the black-box encoder's
+remaining 6–37 % at equal PSNR: intra blocks inside inter frames
+(newly uncovered content is coded as inter residual), rectangular
+partitions, per-frame quantizer modulation and hidden alt-ref frames
+on this streaming path (the batch [`encode_vp9_lossy_sequence_with`]
+entries have alt-refs), and mode decisions on true rate rather than
+SAD plus estimated bits.
+
 ### Framework registry (round 445)
 
 `register( )` installs a real decode+encode registration under the
@@ -602,18 +727,19 @@ prediction sees the decoder's exact state. Public entry points:
 8, 10 and 12 bits, the 4:4:0 trio via the framework's `Yuv440P` /
 `Yuv440P10Le` / `Yuv440P12Le` labels since core 0.1.35; wire-tag
 claims `VP90` / `VP09` /
-`V_VP9`; a typed `q` / `lossless` encoder-options schema), and
+`V_VP9`; a typed encoder-options schema — see the section above), and
 [`make_decoder`] / [`make_encoder`] expose the direct-factory half of
 the dual-API convention:
 
 * [`Vp9Encoder`] rides the **chained default GOP path** one frame per
   `send_frame` (the stateful push forms of the sequence engines):
+  under `reference_search=true` its
   packet bytes are pinned **byte-identical** to the matching batch
   entry at 8-bit 4:2:0 / 4:4:4, 10/12-bit, 4:4:0 at every depth
   (`Yuv440P*` input → [`encode_vp9_lossy_sequence_440`] /
   [`encode_vp9_lossy_sequence_hbd_440`] bytes), and under
-  `lossless=true` (8-bit 4:2:0), with keyframe packet flags and pts
-  passthrough.
+  `lossless=true` (8-bit 4:2:0), with keyframe packet flags and
+  frame-period packet timing.
 * [`Vp9Decoder`] streams packets through [`Vp9SequenceDecoder`] — the
   incremental, stateful form of [`decode_vp9_sequence`] (which is now
   a thin loop over it): the §8.10 reference buffers + `FrameStore[ ]`,

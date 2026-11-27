@@ -44,6 +44,10 @@ All notable changes to `oxideav-vp9` are recorded here.
   - **loop filter**: the level by a bracketing descent (eleven passes
     at most) instead of all 63 levels, eight sharpness values and
     sixty delta probes.
+  Effort `0` drops below-8x8 splits and the interpolation-kernel
+  election and tries two transform sizes (BD-rate −33 % against the
+  previous output); `2` tries every transform size and elects the
+  loop-filter deltas (−38.4 %, 1.8x the time of `1`).
 - Encoder `threads` option (default serial) and
   `Encoder::set_execution_context`: the coded bytes are identical at
   every thread count. Threads work on tile columns (an inter frame's
@@ -66,8 +70,9 @@ All notable changes to `oxideav-vp9` are recorded here.
 
 - The framework encoder's default lossy stream changed (see the
   `effort` ladder under Added): on 448x256 clips at q 60..180 it is
-  **6–8x faster** (0.158 → 0.022 s/frame on a 24-frame fractal zoom at
-  q = 110, one thread) and **BD-rate −38 %** on average against the
+  **about 10x faster** (0.158 → 0.016 s/frame and 106 502 → 77 117
+  bytes at 41.3 → 41.5 dB on a 24-frame fractal zoom at q = 110, one
+  thread) and **BD-rate −38 %** on average against the
   previous output (fractal zoom −38 %, synthetic test pattern −13 %,
   two textured pans with noise −55 % / −46 %; PSNR against the
   source measured with a black-box decoder). `reference_search=true`

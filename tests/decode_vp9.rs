@@ -1,3 +1,5 @@
+//! Run the separate corpus checks with `cargo test --test decode_vp9 -- --ignored`.
+//!
 //! End-to-end intra-frame decode pins for [`oxideav_vp9::decode_vp9`] /
 //! [`oxideav_vp9::decode_intra_frame`] — VP9 spec v0.7 §6.2 → §6.3 →
 //! §6.4 → §8.5/§8.6/§8.7 → §8.8 → §8.10 composition.
@@ -621,18 +623,11 @@ fn show_existing_frame_is_unsupported() {
     assert_eq!(decode_vp9(&[0x88]), Err(Error::Unsupported));
 }
 
-/// Workspace-checkout sweep: when the docs corpus is reachable
-/// (running inside the umbrella checkout), decode the leading
-/// keyframe of every intra-leading fixture and compare byte-exactly
-/// against the staged `expected.yuv` prefix. Standalone CI (no docs
-/// tree) exercises the three embedded fixtures above instead.
+/// Decode each leading keyframe and compare against the reference prefix.
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn docs_corpus_intra_fixtures_decode_byte_exact() {
     let base = std::path::Path::new("../../docs/video/vp9/fixtures");
-    if !base.is_dir() {
-        eprintln!("docs corpus not present; embedded-fixture pins cover this configuration");
-        return;
-    }
     let fixtures = [
         "tiny-i-only-16x16",
         "lossless-i-only",
@@ -659,6 +654,7 @@ fn docs_corpus_intra_fixtures_decode_byte_exact() {
         let out = decode_vp9(frame).expect(name);
         // Multi-frame fixtures concatenate per-frame planar output;
         // compare the keyframe-sized prefix.
+        assert!(!out.is_empty(), "{name}: empty keyframe");
         assert!(
             out.len() <= expected.len(),
             "{name}: output longer than expected.yuv"
@@ -681,12 +677,9 @@ fn docs_corpus_intra_fixtures_decode_byte_exact() {
 /// producing scattered ±1 errors (the historic 23-byte divergence). The
 /// keyframe must reconstruct byte-exact.
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn superframe2_keyframe_byte_exact() {
     let base = std::path::Path::new("../../docs/video/vp9/fixtures/superframe-2");
-    if !base.is_dir() {
-        eprintln!("docs corpus not present; docs-gated");
-        return;
-    }
     let ivf = std::fs::read(base.join("input.ivf")).expect("input.ivf");
     let expected = std::fs::read(base.join("expected.yuv")).expect("expected.yuv");
     // First IVF frame = the keyframe superframe (one VP9 sub-frame here).

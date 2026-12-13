@@ -1,9 +1,9 @@
+//! Run the separate corpus checks with `cargo test --test corpus_threads -- --ignored`.
+//!
 //! Whole-corpus thread-budget invariance: every staged fixture under
 //! `docs/video/vp9/fixtures/` decodes through the framework
 //! [`oxideav_vp9::Vp9Decoder`] to the same bytes at every thread budget
-//! (serial, 2, 4, 8, 18 and `auto`), and — where the fixture stages a
-//! full-sequence `expected.yuv` — to exactly that ground truth.
-//! Docs-gated (standalone CI has no docs tree).
+//! (serial, 2, 4, 8, 18 and auto) and matches the complete reference.
 
 use oxideav_core::{Decoder, ExecutionContext, Frame, Packet, TimeBase};
 
@@ -15,9 +15,10 @@ fn ivf_packets(ivf: &[u8]) -> Vec<Packet> {
     while at + 12 <= ivf.len() {
         let size = u32::from_le_bytes([ivf[at], ivf[at + 1], ivf[at + 2], ivf[at + 3]]) as usize;
         at += 12;
-        if at + size > ivf.len() {
-            break;
-        }
+        assert!(
+            size > 0 && size <= ivf.len() - at,
+            "truncated or empty IVF packet"
+        );
         out.push(Packet::new(
             0,
             TimeBase::MILLIS,
@@ -25,6 +26,8 @@ fn ivf_packets(ivf: &[u8]) -> Vec<Packet> {
         ));
         at += size;
     }
+    assert_eq!(at, ivf.len(), "incomplete IVF header");
+    assert!(!out.is_empty(), "no IVF packets");
     out
 }
 
@@ -54,12 +57,9 @@ fn decode_bytes(packets: &[Packet], exec: &ExecutionContext) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn corpus_is_thread_budget_invariant_and_matches_ground_truth() {
     let root = std::path::Path::new("../../docs/video/vp9/fixtures");
-    if !root.is_dir() {
-        eprintln!("docs corpus not present; docs-gated");
-        return;
-    }
     let budgets = [
         ExecutionContext::with_threads(2),
         ExecutionContext::with_threads(4),
@@ -68,17 +68,15 @@ fn corpus_is_thread_budget_invariant_and_matches_ground_truth() {
         ExecutionContext::auto(),
     ];
     let mut swept = 0usize;
-    let mut exact = 0usize;
     let mut dirs: Vec<_> = std::fs::read_dir(root)
         .expect("fixtures dir")
-        .map(|e| e.expect("entry").path())
+        .map(|e| e.expect("fixture directory entry"))
+        .filter(|e| e.file_type().expect("fixture file type").is_dir())
+        .map(|e| e.path())
         .collect();
     dirs.sort();
     for dir in dirs {
         let ivf_path = dir.join("input.ivf");
-        if !ivf_path.is_file() {
-            continue;
-        }
         let name = dir.file_name().unwrap().to_string_lossy().into_owned();
         let packets = ivf_packets(&std::fs::read(&ivf_path).expect("input.ivf"));
         let serial = decode_bytes(&packets, &ExecutionContext::serial());
@@ -90,15 +88,12 @@ fn corpus_is_thread_budget_invariant_and_matches_ground_truth() {
                 exec.threads
             );
         }
-        if let Ok(expected) = std::fs::read(dir.join("expected.yuv"))
-            && expected.len() == serial.len()
-        {
-            assert!(expected == serial, "{name}: differs from expected.yuv");
-            exact += 1;
-        }
+        let expected = std::fs::read(dir.join("expected.yuv"))
+            .unwrap_or_else(|e| panic!("{name}: expected.yuv: {e}"));
+        assert!(!expected.is_empty(), "{name}: empty reference");
+        assert_eq!(expected.len(), serial.len(), "{name}: sequence length");
+        assert!(expected == serial, "{name}: differs from expected.yuv");
         swept += 1;
     }
-    eprintln!("swept {swept} fixtures, {exact} matched a full-sequence expected.yuv");
-    assert!(swept >= 40, "corpus sweep covered {swept} fixtures");
-    assert!(exact >= 40, "only {exact} fixtures matched expected.yuv");
+    assert!(swept >= 56, "corpus sweep covered {swept} fixtures");
 }

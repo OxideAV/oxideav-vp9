@@ -1,3 +1,5 @@
+//! Run the separate corpus checks with `cargo test --test decode_inter -- --ignored`.
+//!
 //! End-to-end inter-frame (P-frame) decode pins for
 //! [`oxideav_vp9::decode_vp9_sequence`] — VP9 spec v0.7 §6.4.11
 //! `inter_frame_mode_info( )` + §6.5 motion-vector reference search +
@@ -8,7 +10,7 @@
 //! `highprec_mvs=1`, `filter_mode=1`, single-reference LAST) is embedded
 //! verbatim (both frame payloads + the expected planar output) so the pin
 //! runs in standalone CI where the docs tree is not checked out. A second
-//! docs-gated test re-parses the IVF directly when the corpus is present.
+//! opt-in check parses the corresponding staged IVF directly.
 //!
 //! `expected.yuv` (12288 B) is byte-for-byte ground truth produced by an
 //! independent decoder run over the same bitstream (see the fixture
@@ -595,12 +597,9 @@ fn show_existing_frame_unwritten_slot_is_invalid() {
 /// full two-frame sequence decodes byte-exact. Standalone CI (no docs
 /// tree) is covered by the embedded pin above.
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn docs_corpus_inter_fixture_decodes_byte_exact() {
     let base = std::path::Path::new("../../docs/video/vp9/fixtures/i-frame-then-p-frame-64x64");
-    if !base.is_dir() {
-        eprintln!("docs corpus not present; embedded pin covers this configuration");
-        return;
-    }
     let ivf = std::fs::read(base.join("input.ivf")).expect("input.ivf");
     let expected = std::fs::read(base.join("expected.yuv")).expect("expected.yuv");
 
@@ -661,12 +660,9 @@ fn ivf_chunks(ivf: &[u8]) -> Vec<Vec<u8>> {
 /// embedded pin covers. The §7.2.5 error-resilient + frame-parallel header
 /// path is validated end-to-end against real pixels here.
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn frame_parallel_mode_four_frame_sequence_byte_exact() {
     let base = std::path::Path::new("../../docs/video/vp9/fixtures/frame-parallel-mode");
-    if !base.is_dir() {
-        eprintln!("docs corpus not present; frame-parallel-mode is docs-gated");
-        return;
-    }
     let ivf = std::fs::read(base.join("input.ivf")).expect("input.ivf");
     let expected = std::fs::read(base.join("expected.yuv")).expect("expected.yuv");
 
@@ -703,12 +699,9 @@ fn frame_parallel_mode_four_frame_sequence_byte_exact() {
 /// threading the arithmetic decoder desynchronises partway through the second
 /// superblock; with it the whole four-frame sequence reconstructs byte-exact.
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn profile0_common_path_inter_sequence_byte_exact() {
     let base = std::path::Path::new("../../docs/video/vp9/fixtures/profile-0-yuv420-8bit");
-    if !base.is_dir() {
-        eprintln!("docs corpus not present; profile-0 is docs-gated");
-        return;
-    }
     let ivf = std::fs::read(base.join("input.ivf")).expect("input.ivf");
     let expected = std::fs::read(base.join("expected.yuv")).expect("expected.yuv");
 
@@ -740,12 +733,9 @@ fn profile0_common_path_inter_sequence_byte_exact() {
 /// non-superframe content and the decode is identical when routed through
 /// it (the canonical demux order: IVF chunk -> superframe split -> decode).
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn superframe_split_is_transparent_on_plain_chunks() {
     let base = std::path::Path::new("../../docs/video/vp9/fixtures/frame-parallel-mode");
-    if !base.is_dir() {
-        eprintln!("docs corpus not present; docs-gated");
-        return;
-    }
     let ivf = std::fs::read(base.join("input.ivf")).expect("input.ivf");
     let expected = std::fs::read(base.join("expected.yuv")).expect("expected.yuv");
 
@@ -777,12 +767,9 @@ fn superframe_split_is_transparent_on_plain_chunks() {
 /// keyframe, the hidden alt-ref frames, the `show_existing_frame` re-displays,
 /// and every visible P-frame — decodes byte-exact against `expected.yuv`.
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn show_existing_corpus_decodes_byte_exact() {
     let base = std::path::Path::new("../../docs/video/vp9/fixtures/show-existing-frame");
-    if !base.is_dir() {
-        eprintln!("docs corpus not present; docs-gated");
-        return;
-    }
     let ivf = std::fs::read(base.join("input.ivf")).expect("input.ivf");
     let expected = std::fs::read(base.join("expected.yuv")).expect("expected.yuv");
 
@@ -821,12 +808,9 @@ fn show_existing_corpus_decodes_byte_exact() {
 /// historic ±1-per-frame divergence. Also exercises §8.10 hidden-frame
 /// reference updates and per-frame `frame_context_idx` switching.
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn superframe2_sequence_byte_exact() {
     let base = std::path::Path::new("../../docs/video/vp9/fixtures/superframe-2");
-    if !base.is_dir() {
-        eprintln!("docs corpus not present; docs-gated");
-        return;
-    }
     let ivf = std::fs::read(base.join("input.ivf")).expect("input.ivf");
     let expected = std::fs::read(base.join("expected.yuv")).expect("expected.yuv");
 
@@ -876,12 +860,9 @@ fn superframe2_sequence_byte_exact() {
 /// `show-existing-frame` — so §8.5.2's `Round2( p0 + p1, 1 )` compound
 /// average is corpus-validated, not just unit-tested.
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn full_corpus_sequences_byte_exact() {
     let root = std::path::Path::new("../../docs/video/vp9/fixtures");
-    if !root.is_dir() {
-        eprintln!("docs corpus not present; docs-gated");
-        return;
-    }
     for name in [
         "tiny-i-only-16x16",
         "i-frame-then-p-frame-64x64",
@@ -1034,25 +1015,16 @@ fn full_corpus_sequences_byte_exact() {
         check_fixture_byte_exact(root, name);
     }
 
-    // Round-420 corpus extension (self-encoded; presence-gated until
-    // the staged bytes land in docs — the builder + docs-gated
-    // identity test live in the crate already):
+    // Round-420 corpus extension:
     //
     // * lossy-filtered-gop — the corpus's first stream whose non-zero
     //   `loop_filter_level`s are ELECTED by this crate's own encoder
     //   (per-frame §8.8 SSE-vs-source sweep) with the encode-side
     //   §8.8 chain filtering the reference reconstructions (the
     //   existing non-zero-level streams are black-box encodes).
-    for name in ["lossy-filtered-gop"] {
-        if !root.join(name).is_dir() {
-            eprintln!("{name}: not yet staged; docs-gated");
-            continue;
-        }
-        check_fixture_byte_exact(root, name);
-    }
+    check_fixture_byte_exact(root, "lossy-filtered-gop");
 
-    // Round-434 corpus extension (staged; presence-gated so older docs
-    // checkouts still sweep clean):
+    // Round-434 corpus extension:
     //
     // * tiles-2col-4row-inter — the corpus's first `tile_rows_log2 > 0`
     //   stream, closing the tile-ROWS gap recorded in the
@@ -1062,17 +1034,9 @@ fn full_corpus_sequences_byte_exact() {
     //   payloads per frame (8 §9.2 coder brackets, per-tile left/above
     //   context interaction, intra + §8.5.2 inter prediction across
     //   tile-row boundaries).
-    for name in ["tiles-2col-4row-inter"] {
-        if !root.join(name).is_dir() {
-            eprintln!("{name}: not yet staged; docs-gated");
-            continue;
-        }
-        check_fixture_byte_exact(root, name);
-    }
+    check_fixture_byte_exact(root, "tiles-2col-4row-inter");
 
-    // Round-441 corpus extensions (self-encoded; presence-gated until
-    // the staged bytes land in docs — builders + docs-gated identity
-    // tests live in the crate already):
+    // Round-441 corpus extensions:
     //
     // * lossy-444-gop — the corpus's first self-encoded non-4:2:0
     //   lossy stream (profile 1, chain framing: §7.2.6 prev-MV
@@ -1087,17 +1051,10 @@ fn full_corpus_sequences_byte_exact() {
     //   so the byte-exact sweep pins the persistence fold against the
     //   reference decode.
     for name in ["lossy-444-gop", "lossy-hbd10-gop", "lossy-lf-deltas-gop"] {
-        if !root.join(name).is_dir() {
-            eprintln!("{name}: not yet staged; docs-gated");
-            continue;
-        }
         check_fixture_byte_exact(root, name);
     }
 
-    // Round-445 corpus extensions (self-encoded through the round-445
-    // chained-DEFAULT public entries; presence-gated until the staged
-    // bytes land in docs — builders + docs-gated identity tests live
-    // in the crate already):
+    // Round-445 corpus extensions:
     //
     // * lossless-chained-gop — the corpus's first chain-framed
     //   LOSSLESS stream (§7.2.6 UsePrevFrameMvs == 1 over §8.7.2 WHT
@@ -1114,17 +1071,10 @@ fn full_corpus_sequences_byte_exact() {
         "lossy-hbd12-422-gop",
         "lossy-rc-gop",
     ] {
-        if !root.join(name).is_dir() {
-            eprintln!("{name}: not yet staged; docs-gated");
-            continue;
-        }
         check_fixture_byte_exact(root, name);
     }
 
-    // Round-448 corpus extensions (self-encoded through the new public
-    // 4:4:0 entries; presence-gated until the staged bytes land in
-    // docs — builders + docs-gated identity tests live in the crate
-    // already):
+    // Round-448 corpus extensions:
     //
     // * lossy-440-gop — the corpus's first SELF-ENCODED 4:4:0 stream
     //   (profile 1, ssx = 0 / ssy = 1: the §8.5.2.1 row-only chroma MV
@@ -1133,10 +1083,6 @@ fn full_corpus_sequences_byte_exact() {
     // * lossy-hbd12-440-gop — profile 3, 12-bit, 4:4:0: the only §7.2
     //   format-matrix corner that had NO corpus fixture at all.
     for name in ["lossy-440-gop", "lossy-hbd12-440-gop"] {
-        if !root.join(name).is_dir() {
-            eprintln!("{name}: not yet staged; docs-gated");
-            continue;
-        }
         check_fixture_byte_exact(root, name);
     }
 }
@@ -1150,19 +1096,16 @@ fn full_corpus_sequences_byte_exact() {
 /// no-op on the single-column rest) must never change a byte of
 /// output. Docs-gated on the staged corpus.
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn full_corpus_tile_parallel_decode_matches_serial() {
     let root = std::path::Path::new("../../docs/video/vp9/fixtures");
-    if !root.is_dir() {
-        eprintln!("docs corpus not present; docs-gated");
-        return;
-    }
     let exec = oxideav_core::ExecutionContext::with_threads(4);
     let mut checked = 0usize;
     let mut entries: Vec<_> = std::fs::read_dir(root)
         .expect("fixtures dir")
-        .filter_map(|e| e.ok())
+        .map(|e| e.expect("fixture directory entry"))
+        .filter(|e| e.file_type().expect("fixture file type").is_dir())
         .map(|e| e.path())
-        .filter(|p| p.join("input.ivf").is_file())
         .collect();
     entries.sort();
     for base in entries {
@@ -1179,6 +1122,7 @@ fn full_corpus_tile_parallel_decode_matches_serial() {
             decode_vp9_sequence(&refs).unwrap_or_else(|e| panic!("{name}: serial decode {e:?}"));
         let parallel = oxideav_vp9::decode_vp9_sequence_with(&refs, &exec)
             .unwrap_or_else(|e| panic!("{name}: tile-parallel decode {e:?}"));
+        assert!(!serial.is_empty(), "{name}: empty decode");
         assert_eq!(parallel.len(), serial.len(), "{name}: frame count");
         for (i, (p, s)) in parallel.iter().zip(&serial).enumerate() {
             assert_eq!(
@@ -1190,7 +1134,7 @@ fn full_corpus_tile_parallel_decode_matches_serial() {
         checked += 1;
     }
     assert!(
-        checked >= 40,
+        checked >= 56,
         "expected the whole staged corpus, got {checked}"
     );
 }
@@ -1264,6 +1208,7 @@ fn check_fixture_byte_exact(root: &std::path::Path, name: &str) {
     for f in &frames {
         got.extend(f.to_planar_bytes());
     }
+    assert!(!expected.is_empty(), "{name}: empty expected.yuv");
     assert_eq!(got.len(), expected.len(), "{name}: planar length");
     let diffs = got
         .iter()
@@ -1286,12 +1231,9 @@ fn check_fixture_byte_exact(root: &std::path::Path, name: &str) {
 /// frame's counts, so any miscount desynchronises the §9.2 boolean
 /// decoder almost immediately.
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn backward_adaptation_fixture_flags_pin_the_refresh_probs_path() {
     let base = std::path::Path::new("../../docs/video/vp9/fixtures/backward-adaptation");
-    if !base.is_dir() {
-        eprintln!("docs corpus not present; docs-gated");
-        return;
-    }
     let ivf = std::fs::read(base.join("input.ivf")).expect("input.ivf");
     let mut n_frames = 0usize;
     let mut n_inter = 0usize;
@@ -1334,12 +1276,9 @@ fn backward_adaptation_fixture_flags_pin_the_refresh_probs_path() {
 /// path (e.g. if a regenerated stream lost its tiling or lossless
 /// flag).
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn round_409_fixture_flags_pin_their_feature_classes() {
     let root = std::path::Path::new("../../docs/video/vp9/fixtures");
-    if !root.is_dir() {
-        eprintln!("docs corpus not present; docs-gated");
-        return;
-    }
     // Per-fixture predicate over every non-show-existing frame header:
     // (name, check(frame_index, hdr)).
     type Check = fn(usize, &oxideav_vp9::Vp9FrameHeader);
@@ -1404,12 +1343,9 @@ fn round_409_fixture_flags_pin_their_feature_classes() {
 /// path (e.g. if a regenerated stream lost its chroma geometry, bit
 /// depth, tiling, color signalling, or segmentation mode).
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn round_412_fixture_flags_pin_their_feature_classes() {
     let root = std::path::Path::new("../../docs/video/vp9/fixtures");
-    if !root.is_dir() {
-        eprintln!("docs corpus not present; docs-gated");
-        return;
-    }
 
     // Per-frame invariants (every non-show-existing frame).
     type Check = fn(usize, &oxideav_vp9::Vp9FrameHeader);
@@ -1655,12 +1591,9 @@ fn round_412_fixture_flags_pin_their_feature_classes() {
 /// the crate's `staged_sub8x8_fixture_matches_builder` unit test pins
 /// the staged bytes as the writer's exact output.)
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn round_415_fixture_flags_pin_their_feature_classes() {
     let root = std::path::Path::new("../../docs/video/vp9/fixtures");
-    if !root.is_dir() {
-        eprintln!("docs corpus not present; docs-gated");
-        return;
-    }
 
     // render-size-128x72: every coded frame codes the §6.2.3
     // render_and_frame_size_different = 1 arm (64x64 coded, 128x72
@@ -1738,12 +1671,9 @@ fn round_415_fixture_flags_pin_their_feature_classes() {
 /// `staged_temporal_segmap_fixture_matches_builder` unit test pins the
 /// staged bytes as the writer's exact output.)
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn round_418_fixture_flags_pin_their_feature_classes() {
     let root = std::path::Path::new("../../docs/video/vp9/fixtures");
-    if !root.is_dir() {
-        eprintln!("docs corpus not present; docs-gated");
-        return;
-    }
 
     let ivf = std::fs::read(root.join("temporal-seg-predicted").join("input.ivf")).expect("ivf");
     let chunks = ivf_chunks(&ivf);
@@ -1885,12 +1815,9 @@ fn round_418_fixture_flags_pin_their_feature_classes() {
 /// the staged bytes as the encoder's exact output.) Presence-gated
 /// until the staged bytes land in docs.
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn round_420_filtered_gop_fixture_flags_pin_elected_levels() {
     let base = std::path::Path::new("../../docs/video/vp9/fixtures/lossy-filtered-gop");
-    if !base.is_dir() {
-        eprintln!("lossy-filtered-gop not yet staged; docs-gated");
-        return;
-    }
     let ivf = std::fs::read(base.join("input.ivf")).expect("ivf");
     let chunks = ivf_chunks(&ivf);
     assert_eq!(chunks.len(), 4, "4 coded packets");
@@ -1926,12 +1853,9 @@ fn round_420_filtered_gop_fixture_flags_pin_elected_levels() {
 /// silently drop the row split and the byte-exact sweep would degrade
 /// into re-testing tile columns. Presence-gated on the staged docs.
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn round_434_tile_rows_fixture_flags_pin_row_split() {
     let base = std::path::Path::new("../../docs/video/vp9/fixtures/tiles-2col-4row-inter");
-    if !base.is_dir() {
-        eprintln!("tiles-2col-4row-inter not yet staged; docs-gated");
-        return;
-    }
     let ivf = std::fs::read(base.join("input.ivf")).expect("ivf");
     let chunks = ivf_chunks(&ivf);
     assert_eq!(chunks.len(), 2, "keyframe + 1 P-frame");
@@ -1965,12 +1889,9 @@ fn round_434_tile_rows_fixture_flags_pin_row_split() {
 /// could silently drop the update and the byte-exact sweep would stop
 /// covering the persistence fold. Presence-gated on the staged docs.
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn round_441_lf_deltas_fixture_flags_pin_update_then_persist() {
     let base = std::path::Path::new("../../docs/video/vp9/fixtures/lossy-lf-deltas-gop");
-    if !base.is_dir() {
-        eprintln!("lossy-lf-deltas-gop not yet staged; docs-gated");
-        return;
-    }
     let ivf = std::fs::read(base.join("input.ivf")).expect("ivf");
     let chunks = ivf_chunks(&ivf);
     assert_eq!(chunks.len(), 4, "4 coded packets");
@@ -2016,15 +1937,12 @@ fn round_441_lf_deltas_fixture_flags_pin_update_then_persist() {
 /// covered geometry and the byte-exact sweep would degrade. Presence-
 /// gated on the staged docs.
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn round_448_yuv440_fixture_flags_pin_their_geometry() {
     let root = std::path::Path::new("../../docs/video/vp9/fixtures");
     for (name, profile, bit_depth) in [("lossy-440-gop", 1u8, 8u8), ("lossy-hbd12-440-gop", 3, 12)]
     {
         let base = root.join(name);
-        if !base.is_dir() {
-            eprintln!("{name}: not yet staged; docs-gated");
-            continue;
-        }
         let ivf = std::fs::read(base.join("input.ivf")).expect("input.ivf");
         let chunks = ivf_chunks(&ivf);
         assert_eq!(chunks.len(), 4, "{name}: 4 coded packets");
@@ -2073,12 +1991,9 @@ fn round_448_yuv440_fixture_flags_pin_their_geometry() {
 ///   `PARTITION_NONE` / `PARTITION_SPLIT` superblocks, including sub-8x8
 ///   inter blocks carrying per-sub-block motion vectors.
 #[test]
+#[ignore = "requires the separate docs/video/vp9/fixtures checkout"]
 fn segments_aq_sequence_byte_exact() {
     let base = std::path::Path::new("../../docs/video/vp9/fixtures/segments-aq-mode");
-    if !base.is_dir() {
-        eprintln!("docs corpus not present; docs-gated");
-        return;
-    }
     let ivf = std::fs::read(base.join("input.ivf")).expect("input.ivf");
     let expected = std::fs::read(base.join("expected.yuv")).expect("expected.yuv");
 

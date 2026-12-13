@@ -154,7 +154,7 @@ pub fn mode_to_mode_type(mode: u8) -> usize {
 ///   `LAST_FRAME = 1`, `GOLDEN_FRAME = 2`, `ALTREF_FRAME = 3` (so
 ///   `ref_frame` is always in `0..4`).
 /// * `y_mode` — `YModes[ loopRow ][ loopCol ]` per §6.4.15 (intra:
-///   one of the ten §7.4.5 [`crate::intra::PredMode`] discriminants
+///   one of the ten §7.4.5 `crate::intra::PredMode` discriminants
 ///   `0..=9`) or §7.4.11 (inter: one of the four MV modes
 ///   [`NEARESTMV`] / [`NEARMV`] / [`ZEROMV`] / [`NEWMV`] =
 ///   `10..=13`). §8.8.4 step 1 maps it to `modeType = 1` for

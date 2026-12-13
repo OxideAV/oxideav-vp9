@@ -172,7 +172,7 @@
 //!   loop reads is also a later-round increment. The round-14 surface
 //!   is internal-only.
 //! * Round 15 lands the first slice of the §6.4 per-block mode-info
-//!   decode the round-14 [`residual_intra`] driver currently consumes
+//!   decode the round-14 `residual_intra` driver currently consumes
 //!   via a caller-supplied bundle: the §9.3.3 generic `tree_decode( )`
 //!   helper, the §6.4.8 `read_skip( )` syntax element (with the §6.4.9
 //!   `seg_feature_active( SEG_LVL_SKIP )` early-return and the §9.3.2
@@ -273,7 +273,7 @@
 //!   `read_partition_probs( )` compressed-header sweep both land in a
 //!   later round; the round-18 surface is internal-only.
 //! * Round 19 lands the §6.4.3 recursive `decode_partition()` driver
-//!   itself, composing the round-18 [`partition::decode_partition_type`]
+//!   itself, composing the round-18 `partition::decode_partition_type`
 //!   primitive with the §10.2 `subsize_lookup` traversal and the §6.4.3
 //!   tail write-back into the `AbovePartitionContext[ ]` /
 //!   `LeftPartitionContext[ ]` strips. The driver walks the §6.4.3
@@ -287,7 +287,7 @@
 //!   partition != PARTITION_SPLIT`. `PartitionContextState` exposes the
 //!   `Sb64Cols * 8` / `Sb64Rows * 8` strips with the §7.4 zero-reset
 //!   and the §6.4.2 `clear_left( )` helper; `PartitionProbsKind` selects
-//!   between the keyframe [`partition::KF_PARTITION_PROBS`] direct path
+//!   between the keyframe `partition::KF_PARTITION_PROBS` direct path
 //!   and an inter-frame running `partition_probs[ ]` table per the
 //!   §9.3.2 listing. Leaf blocks (the §6.4.4 `decode_block( )` call
 //!   sites — `mode_info` / `residual` not yet wired) are accumulated
@@ -311,25 +311,25 @@
 //!   §6.3.9 / §6.3.10 / §6.3.12..§6.3.17 must land first so the coder
 //!   cursor lines up across the whole inter branch. Single source of
 //!   truth: the §10.5 default table is re-exported from
-//!   [`mode_info::DEFAULT_IS_INTER_PROB`] (round 21) into
+//!   `mode_info::DEFAULT_IS_INTER_PROB` (round 21) into
 //!   `compressed::DEFAULT_IS_INTER_PROB_TABLE`. The round-22 surface
 //!   is internal-only.
 //! * Round 34 wires the §6.3 `if ( FrameIsIntra == 0 )` outer
 //!   dispatch into a new public [`parse_compressed_header_inter`]
 //!   entry point that composes the round-22..30 primitives in spec
 //!   order:
-//!   §6.3.9 [`compressed::read_inter_mode_probs`] →
-//!   §6.3.10 [`compressed::read_interp_filter_probs`] gated on
+//!   §6.3.9 `compressed::read_inter_mode_probs` →
+//!   §6.3.10 `compressed::read_interp_filter_probs` gated on
 //!   `interpolation_filter == SWITCHABLE` →
-//!   §6.3.11 [`compressed::read_is_inter_probs`] →
-//!   §6.3.12 [`compressed::frame_reference_mode`] (which also fires
-//!   §6.3.18 [`compressed::setup_compound_reference_mode`] on the
+//!   §6.3.11 `compressed::read_is_inter_probs` →
+//!   §6.3.12 `compressed::frame_reference_mode` (which also fires
+//!   §6.3.18 `compressed::setup_compound_reference_mode` on the
 //!   non-`SingleReference` arms) →
-//!   §6.3.13 [`compressed::read_frame_reference_mode_probs`] →
-//!   §6.3.14 [`compressed::read_y_mode_probs`] →
-//!   §6.3.15 [`compressed::read_partition_probs`] →
-//!   §6.3.16 [`compressed::mv_probs`] (which fires
-//!   §6.3.17 [`compressed::update_mv_prob`] per cell and walks the
+//!   §6.3.13 `compressed::read_frame_reference_mode_probs` →
+//!   §6.3.14 `compressed::read_y_mode_probs` →
+//!   §6.3.15 `compressed::read_partition_probs` →
+//!   §6.3.16 `compressed::mv_probs` (which fires
+//!   §6.3.17 `compressed::update_mv_prob` per cell and walks the
 //!   high-precision tail when `allow_high_precision_mv == 1`).
 //!   The intra prefix (§6.3.1 / §6.3.2 / §6.3.7 / §6.3.8) is
 //!   factored out into a shared crate-local helper so both

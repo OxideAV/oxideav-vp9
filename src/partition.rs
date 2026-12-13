@@ -1066,7 +1066,7 @@ pub(crate) fn decode_tile(
 /// `tile_payload_sizes( sz, tile_rows_log2, tile_cols_log2 )` per spec
 /// §6.4 lines 2306-2311 — the byte-stream prefix walk that derives the
 /// per-tile size budget WITHOUT invoking the §9.2 bool coder or the
-/// §6.4.2 [`decode_tile`] body.
+/// §6.4.2 `decode_tile` body.
 ///
 /// ```text
 /// for ( tileRow = 0; tileRow < tileRows; tileRow++ ) {
@@ -1102,10 +1102,10 @@ pub(crate) fn decode_tile(
 /// tile's slot; the last entry is the spec's `tile_size = sz`
 /// assignment for the `lastTile` case (line 2308).
 ///
-/// This is the pure byte-arithmetic subset of [`decode_tiles`] — it
+/// This is the pure byte-arithmetic subset of `decode_tiles` — it
 /// is what a §6.4 demuxer needs to slice a frame's tile payload into
 /// per-tile bool-coder sub-streams, and what the round-32 §6.4.2
-/// [`decode_tile`] caller can pre-compute before allocating per-tile
+/// `decode_tile` caller can pre-compute before allocating per-tile
 /// state.
 ///
 /// # Errors

@@ -353,7 +353,7 @@ impl FrameContext {
 /// `data` must be the byte slice of length `header_size_in_bytes`
 /// that follows the uncompressed-header byte-aligned trailing-bits
 /// pad. `lossless` is the §6.2.9 `Lossless` derivation already
-/// available from [`crate::Vp9FrameHeader::quantization::lossless`].
+/// available from `crate::Vp9FrameHeader::quantization::lossless`.
 ///
 /// Walks `read_tx_mode( )` (§6.3.1), the conditional
 /// `tx_mode_probs( )` (§6.3.2), `read_coef_probs( )` (§6.3.7), and
@@ -1288,7 +1288,7 @@ pub(crate) fn setup_compound_reference_mode(
 /// `LAST_FRAME = 1`, `GOLDEN_FRAME = 2`, `ALTREF_FRAME = 3`,
 /// `MAX_REF_FRAMES = 4`).
 ///
-/// Used as the input bundle for §6.3.18 [`setup_compound_reference_mode`]
+/// Used as the input bundle for §6.3.18 `setup_compound_reference_mode`
 /// and as the per-frame state read by §6.4.17 `ref_frames( )` and §6.5
 /// MV-reference search.
 ///
@@ -1345,7 +1345,7 @@ impl RefFrameSignBias {
     }
 }
 
-/// Output of §6.3.18 [`setup_compound_reference_mode`] — the
+/// Output of §6.3.18 `setup_compound_reference_mode` — the
 /// fixed-vs-variable partition of the three inter reference frames.
 ///
 /// `fixed_ref` is the §3 ref-frame index (`LAST_FRAME` / `GOLDEN_FRAME`
@@ -1356,7 +1356,7 @@ impl RefFrameSignBias {
 ///
 /// In every output, the three indices are pairwise distinct elements
 /// of `{LAST_FRAME, GOLDEN_FRAME, ALTREF_FRAME}` — see the
-/// branch-coverage table in [`setup_compound_reference_mode`].
+/// branch-coverage table in `setup_compound_reference_mode`.
 //
 // Forward-staged: consumed by §6.4.16 / §6.4.18 / §6.5 — none of which
 // have landed yet. The `#[allow(dead_code)]` lifts the lint until
@@ -1406,12 +1406,12 @@ pub(crate) fn frame_reference_mode(
     }
 }
 
-/// Per-call MV-probability bundle consumed by §6.3.16 [`mv_probs`].
+/// Per-call MV-probability bundle consumed by §6.3.16 `mv_probs`.
 ///
 /// Aggregates the eight `mv_*_prob[ ]` arrays that the §6.3.16 sweep
 /// rewrites in place, mirroring the variable names in the spec listing
 /// (`vp9-spec.txt` lines 2234-2259). Each slot is updated via
-/// [`update_mv_prob`] (§6.3.17): one `B(252)` flag per cell, and on `1`
+/// `update_mv_prob` (§6.3.17): one `B(252)` flag per cell, and on `1`
 /// a fresh 7-bit `L(7)` literal rewritten as `(mv_prob << 1) | 1`.
 ///
 /// Slot layout:
@@ -1431,7 +1431,7 @@ pub(crate) fn frame_reference_mode(
 /// Total = 65 cells when `allow_high_precision_mv == 0`, 69 when `1`.
 ///
 /// Initial / reset values come from the §10.5 listing (single source of
-/// truth in [`crate::mode_info`]): `DEFAULT_MV_JOINT_PROBS`,
+/// truth in `crate::mode_info`): `DEFAULT_MV_JOINT_PROBS`,
 /// `DEFAULT_MV_SIGN_PROB`, `DEFAULT_MV_CLASS_PROBS`,
 /// `DEFAULT_MV_CLASS0_BIT_PROB`, `DEFAULT_MV_BITS_PROB`,
 /// `DEFAULT_MV_CLASS0_FR_PROBS`, `DEFAULT_MV_FR_PROBS`,

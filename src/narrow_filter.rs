@@ -150,7 +150,7 @@ fn filter4_clamp(value: i32, bit_depth: u8) -> i32 {
 ///   5806-5811.
 /// * `bit_depth` — `BitDepth` per §6.2.2 (8, 10, or 12). Drives both
 ///   the `0x80 << (BitDepth - 8)` offset (lines 5834-5837) and the
-///   `Clip3` range inside [`filter4_clamp`] (line 5825).
+///   `Clip3` range inside `filter4_clamp` (line 5825).
 ///
 /// # Listing
 ///

@@ -6,29 +6,30 @@ All notable changes to `oxideav-vp9` are recorded here.
 
 ### Changed
 
-- Lossy registry / framework encoder (`effort` 0–2; the batch entry
-  points and `reference_search=true` keep their bytes): smaller streams
-  at equal PSNR and less time per frame (#28). Measured on five clips
-  (four at 448x256, one at 1280x720) against 0.0.16 at the same
-  effort: BD-rate **−17.4 %** at the default effort 1 with 0–25 % less
-  time per frame, −4.5 % at effort 0 with about 30 % less time, −21.1 %
-  at effort 2 with 15–100 % more time. The black-box reference encoder
-  (`libvpx-vp9 -deadline good -cpu-used 1`) is now 19.8 % smaller than
-  effort 1 on these clips (33 % before) at a comparable time per frame.
-  The coded bytes of every effort level change; the streams decode to
-  the same samples with this crate's decoder and a black-box one.
+- Lossy registry / framework encoder (the batch entry points and
+  `reference_search=true` keep their bytes): smaller streams at equal
+  PSNR in less time per frame at every effort level (#28). Measured on
+  five clips (four at 448x256, one at 1280x720) against the same
+  effort of 0.0.16: BD-rate **−8.6 % / −15.2 % / −19.5 %** at efforts
+  0 / 1 (default) / 2, at 0.53–0.71 / 0.65–0.92 / 0.43–0.84 of the CPU
+  time per frame (no clip and no quantizer slower, none larger). The
+  black-box reference encoder (`libvpx-vp9 -deadline good -cpu-used
+  1`) is 22.2 % smaller than the default on these clips (33 % before)
+  and 17.5 % smaller than effort 2. The coded bytes of every effort
+  level change; the streams decode to the same samples with this
+  crate's decoder and a black-box one.
   - Keyframes are planned closed-loop by rate-distortion: every
     candidate block is predicted from the true reconstruction,
     transformed with the transform type its mode implies, quantised
     and reconstructed; superblock rows are planned as a wavefront under
     the thread budget, with identical bytes at every count.
   - Inter frames: a rate-distortion partition search over the
-    motion-based plan (efforts 1 and 2), several motion candidates per
-    block given the full evaluation (effort 2), and **intra blocks
-    inside inter frames** (efforts 1 and 2) — a scene cut inside a GOP
+    motion-based plan (efforts 1 and up), and **intra blocks inside
+    inter frames** (efforts 1 and up) — a scene cut inside a GOP
     costs 41–48 % fewer bytes on the frame after the cut.
-  - Block decisions price tokens at their exact cost under the frame's
-    probability bank; the quantiser has a wider zero bin.
+  - The quantiser has a wider zero bin; from effort 2 up transform
+    sizes are chosen on the tokens' exact cost under the frame's
+    probability bank.
   - Speed at unchanged decisions: forward DCT evaluated over all lines
     of a pass at once, tabled token and magnitude costs, zero-bin
     residuals skip their transform, a four-plus-one sub-pel probe
@@ -38,8 +39,12 @@ All notable changes to `oxideav-vp9` are recorded here.
 
 ### Added
 
+- Encoder `effort=3` (`Vp9EncoderOptions::with_effort(3)`): the three
+  best motion candidates of every block coded and compared, and the
+  six loop-filter deltas — 21.1 % smaller than the old effort 2 at
+  equal PSNR, at up to twice its time. `effort` now accepts `0..=3`.
 - `cargo bench --bench encode`: the framework encoder at each effort
-  level (`framework/effort{0,1,2}_320x192_8f`).
+  level (`framework/effort{0,1,2,3}_320x192_8f`).
 
 ## [0.0.16](https://github.com/OxideAV/oxideav-vp9/compare/v0.0.15...v0.0.16) - 2026-12-13
 

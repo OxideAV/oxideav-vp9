@@ -119,6 +119,9 @@ pub(crate) struct RdoqModel {
     lambda: (u64, u64),
     /// Rounding offset of [`Self::quantize`] in 1/64 of a step.
     rounding: i64,
+    /// Block decisions price tokens with [`Self::block_rate`] (else
+    /// with the bit estimate of [`block_rd`]).
+    exact: bool,
 }
 
 impl RdoqModel {
@@ -164,6 +167,7 @@ impl RdoqModel {
             mags,
             lambda: LAMBDA,
             rounding: 32,
+            exact: false,
         }
     }
 
@@ -175,6 +179,17 @@ impl RdoqModel {
             rounding: TUNED_ROUNDING,
             ..Self::new(coef_probs, bit_depth)
         }
+    }
+
+    /// Set whether block decisions price tokens exactly.
+    pub fn with_exact(mut self, exact: bool) -> Self {
+        self.exact = exact;
+        self
+    }
+
+    /// Whether block decisions price tokens with [`Self::block_rate`].
+    pub fn exact(&self) -> bool {
+        self.exact
     }
 
     /// The rounding offset of [`Self::quantize`] in 1/64 of a step.

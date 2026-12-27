@@ -4685,7 +4685,11 @@ fn select_inter_leaf_tx_rd(
                             let q = dc_q.min(ac_q) as u64;
                             if gain * sad * 64 < (64 - model.rounding()) * q {
                                 block.fill(0);
-                                let rate = model.block_rate(&block, plane, tx_sz, DCT_DCT, true, 1);
+                                let rate = if model.exact() {
+                                    model.block_rate(&block, plane, tx_sz, DCT_DCT, true, 1)
+                                } else {
+                                    256
+                                };
                                 cost += sse * 256 + crate::rdoq::mode_lambda(ac_q) * rate / 256;
                                 uncoded += sse * 256;
                                 blocks.push((plane, sx, sy, tx_sz, block));
@@ -4731,7 +4735,7 @@ fn select_inter_leaf_tx_rd(
                                 tx_sz,
                                 dc_q,
                                 ac_q,
-                                rdoq.map(|m| (m, true, DCT_DCT)),
+                                rdoq.filter(|m| m.exact()).map(|m| (m, true, DCT_DCT)),
                             );
                             cost += b.coded + b.rate;
                             uncoded += b.zeroed;
@@ -5385,6 +5389,12 @@ pub(crate) struct EncTuning {
     /// Intra modes of a keyframe block given the full rate-distortion
     /// evaluation, of the ten ranked by prediction error.
     pub intra_modes: usize,
+    /// The wider zero bin and larger coefficient multiplier of
+    /// [`crate::rdoq::RdoqModel::tuned`].
+    pub tuned_quant: bool,
+    /// Block decisions price tokens at their exact cost under the
+    /// frame's bank.
+    pub exact_rate: bool,
 }
 
 /// The §6.2.13 `tile_cols_log2` bounds for a frame `width` pixels
@@ -5473,6 +5483,8 @@ impl EncTuning {
         inter_intra: false,
         subpel_cross: false,
         intra_modes: 1,
+        tuned_quant: false,
+        exact_rate: false,
     };
 
     /// The keyframe `base_q_idx` for inter frames coded at `q`.
@@ -5502,6 +5514,8 @@ impl EncTuning {
             inter_intra: true,
             subpel_cross: true,
             intra_modes: 2,
+            tuned_quant: true,
+            exact_rate: true,
         };
         match effort {
             0 => Self {
@@ -5511,9 +5525,24 @@ impl EncTuning {
                 interp_election: false,
                 rd_depth: None,
                 intra_modes: 1,
+                // With two transform sizes to choose from, the bit
+                // estimate picks better than the exact rate (measured).
+                exact_rate: false,
                 ..base
             },
-            1 => base,
+            // The exact rate is worth 2 % here and costs up to 40 %
+            // more time on noisy content at fine quantizers: level 2
+            // has it.
+            1 => Self {
+                exact_rate: false,
+                ..base
+            },
+            2 => Self {
+                tx_search: TxSearch::All,
+                rd_merge: true,
+                intra_modes: 4,
+                ..base
+            },
             _ => Self {
                 lf: LfSearch::LevelAndDeltas,
                 tx_search: TxSearch::All,
@@ -5560,6 +5589,9 @@ pub(crate) struct EntropyOpts<'a> {
     /// The coefficient election runs with the multiplier and rounding
     /// of the rate-distortion search ([`crate::rdoq::RdoqModel::tuned`]).
     pub tuned: bool,
+    /// Block decisions price tokens at their exact cost under `base`
+    /// ([`crate::rdoq::RdoqModel::block_rate`]).
+    pub exact_rate: bool,
 }
 
 impl EntropyOpts<'_> {
@@ -5572,6 +5604,7 @@ impl EntropyOpts<'_> {
             } else {
                 crate::rdoq::RdoqModel::new(&self.base.coef_probs, bit_depth)
             }
+            .with_exact(self.exact_rate)
         })
     }
 }
@@ -8209,6 +8242,7 @@ pub(crate) fn encode_sequence_lossy_resized_planes(
         forward_updates: true,
         rdoq: true,
         tuned: false,
+        exact_rate: false,
     };
     let kf_stash = EntropyStash::default();
     let encode_kf = |hdr2: &Vp9FrameHeader| {
@@ -8279,6 +8313,7 @@ pub(crate) fn encode_sequence_lossy_resized_planes(
             forward_updates: true,
             rdoq: true,
             tuned: false,
+            exact_rate: false,
         };
         let stash = EntropyStash::default();
         let same_size = (w, h) == (pw, ph);
@@ -9093,7 +9128,8 @@ impl LossyGopEncoder {
                 base: &kf_base,
                 forward_updates: true,
                 rdoq: true,
-                tuned: self.tuning.intra_rd,
+                tuned: self.tuning.tuned_quant,
+                exact_rate: self.tuning.exact_rate,
             };
             let kf_stash = EntropyStash::default();
             // Chain-model sequences take the round-441 keyframe skip
@@ -9243,7 +9279,8 @@ impl LossyGopEncoder {
             base: &base,
             forward_updates: true,
             rdoq: true,
-            tuned: self.tuning.intra_rd,
+            tuned: self.tuning.tuned_quant,
+            exact_rate: self.tuning.exact_rate,
         };
         let stash = EntropyStash::default();
         let tuning = self.tuning;
@@ -10071,6 +10108,7 @@ impl StructuredGopEncoder {
             forward_updates: true,
             rdoq: self.structure.coefficient_rdo,
             tuned: false,
+            exact_rate: false,
         };
         let stash = EntropyStash::default();
         let encode = |hdr2: &Vp9FrameHeader| {
@@ -10252,6 +10290,7 @@ impl StructuredGopEncoder {
             forward_updates: true,
             rdoq: self.structure.coefficient_rdo,
             tuned: false,
+            exact_rate: false,
         };
         let stash = EntropyStash::default();
         let encode = |hdr2: &Vp9FrameHeader| {
@@ -11317,6 +11356,7 @@ pub(crate) fn encode_sequence_lossy_rc_420_budgeted(
         forward_updates: true,
         rdoq: true,
         tuned: false,
+        exact_rate: false,
     };
     let kf_encode_at = |hdr: &Vp9FrameHeader, q: u8| {
         let plan = plan_keyframe_tree(&kf_targets, mi_rows, mi_cols, true, true, 8, q);
@@ -11415,6 +11455,7 @@ pub(crate) fn encode_sequence_lossy_rc_420_budgeted(
             forward_updates: true,
             rdoq: true,
             tuned: false,
+            exact_rate: false,
         };
         let encode_at = |hdr: &Vp9FrameHeader| {
             encode_pframe_lossy_tree_motion_opts(

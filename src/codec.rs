@@ -568,19 +568,24 @@ pub struct Vp9EncoderOptions {
     /// period. Empty (the default): one tick is one frame —
     /// `den/num` of `CodecParameters::frame_rate`.
     pub time_base: String,
-    /// Search effort of the lossy encoder, `0..=2` (default `1`);
+    /// Search effort of the lossy encoder, `0..=3` (default `1`);
     /// higher is slower and smaller. Every level runs the
-    /// predictor-centred motion search over ±64 pixels, the top-down
-    /// rate-aware partition plan, and rate-distortion transform-size /
-    /// skip decisions:
+    /// predictor-centred motion search over ±64 pixels, a motion-based
+    /// partition plan, rate-distortion transform-size / skip decisions
+    /// and a closed-loop rate-distortion keyframe plan:
     ///
-    /// * `0` — no below-8x8 motion splits, one interpolation kernel
-    ///   (`EIGHTTAP`) for every block, the two largest transform sizes
-    ///   per block, the loop-filter level to within four;
-    /// * `1` — below-8x8 splits, a per-block interpolation kernel
-    ///   election, transform sizes tried downward while they improve,
-    ///   the exact loop-filter level by a bracketing search;
-    /// * `2` — every transform size, and the six loop-filter deltas.
+    /// * `0` — the motion-based plan as it is, no below-8x8 motion
+    ///   splits, one interpolation kernel (`EIGHTTAP`), the two largest
+    ///   transform sizes per block, the loop-filter level to within
+    ///   four;
+    /// * `1` — a rate-distortion partition search over the plan, intra
+    ///   blocks inside inter frames, below-8x8 splits, a per-block
+    ///   interpolation kernel election, transform sizes tried downward
+    ///   while they improve, the exact loop-filter level;
+    /// * `2` — block decisions priced at the exact token cost, every
+    ///   transform size, merged blocks tried, more intra modes costed;
+    /// * `3` — the three best motion candidates of every block coded
+    ///   and compared, and the six loop-filter deltas.
     pub effort: u32,
     /// Code with the exhaustive reference search of the batch entry
     /// points instead of the `effort` ladder: every vector of a ±8
@@ -633,7 +638,7 @@ impl Vp9EncoderOptions {
         self
     }
 
-    /// Set `effort` (`0..=2`).
+    /// Set `effort` (`0..=3`).
     #[must_use]
     pub fn with_effort(mut self, v: u32) -> Self {
         self.effort = v;
@@ -708,7 +713,7 @@ impl CodecOptionsStruct for Vp9EncoderOptions {
             name: "effort",
             kind: OptionKind::U32,
             default: OptionValue::U32(1),
-            help: "search effort 0..=2: higher is slower and smaller",
+            help: "search effort 0..=3: higher is slower and smaller",
         },
         OptionField {
             name: "reference_search",
@@ -855,8 +860,8 @@ impl Vp9Encoder {
         // VP9 decoder supports.
         let fmt = params.pixel_format.unwrap_or(PixelFormat::Yuv420P);
         let opts: Vp9EncoderOptions = parse_options(&own_options(&params.options))?;
-        if opts.effort > 2 {
-            return Err(CoreError::invalid("vp9 encoder: effort must be in 0..=2"));
+        if opts.effort > 3 {
+            return Err(CoreError::invalid("vp9 encoder: effort must be in 0..=3"));
         }
 
         // Packet timing: input pts count frames unless the caller names

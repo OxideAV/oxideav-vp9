@@ -603,7 +603,7 @@ typed [`Vp9EncoderOptions`] builders):
 | `q` | `110` | `base_q_idx` of the inter frames, `1..=255` (smaller = better); keyframes code at 3/4 of it |
 | `lossless` | `false` | lossless stream (8-bit 4:2:0 input) |
 | `gop` | `0` | keyframe every `gop` frames; `0` = only the first frame. `Vp9Encoder::force_keyframe( )` requests one for the next frame |
-| `effort` | `1` | `0..=2`, see the ladder below |
+| `effort` | `1` | `0..=3`, see the ladder below |
 | `threads` | `1` | worker threads; the bytes are identical at every count. `Encoder::set_execution_context` sets the same budget |
 | `tile_columns` | `-1` | `tile_cols_log2`; `-1` = by width (1 column below 768 px, 2 at 1280, 4 at 1920, 8 at 3840) |
 | `time_base` | empty | `"num/den"` seconds per `pts` tick when `pts` are not frame counts |
@@ -643,9 +643,14 @@ bracketing search that starts from the previous frame's level.
 
 | effort | adds / removes |
 |---|---|
-| `0` | the motion-based partition plan as it is, no below-8x8 motion splits, `EIGHTTAP` only, the two largest transform sizes per block, one intra mode costed per keyframe block, loop-filter level to within four |
-| `1` | **rate-distortion partition search** (every block of the motion-based plan is also tried split, down to 8x8 and the below-8x8 shape, unless it codes no residual; each candidate is planned, coded and reconstructed, and costed as squared error plus `lambda` times token and mode bits), **intra blocks inside inter frames** (a block that needs a residual is also tried predicted from its decoded neighbours, two transform sizes), below-8x8 splits, per-block interpolation-kernel election, transform sizes tried downward while they improve, two intra modes costed per keyframe block, exact loop-filter level |
-| `2` | the three best motion candidates of a block (reference × mode) given the full evaluation instead of the best by prediction error, four-quadrant blocks of the plan also tried merged, every transform size, four intra modes costed, the six loop-filter deltas |
+| `0` | the motion-based partition plan as it is, no below-8x8 motion splits, `EIGHTTAP` only, the two largest transform sizes per block (chosen on the bit estimate, which picks better than the exact rate between two sizes), one intra mode costed per keyframe block, loop-filter level to within four |
+| `1` | **rate-distortion partition search** (every block of the motion-based plan is also tried split, down to 8x8 and the below-8x8 shape, unless it codes no residual; each candidate is planned, coded and reconstructed, and costed as squared error plus `lambda` times token and mode bits), **intra blocks inside inter frames** (a block that needs a residual is also tried predicted from its decoded neighbours, two transform sizes), below-8x8 splits, per-block interpolation-kernel election, transform sizes tried downward while they improve (on the bit estimate), two intra modes costed per keyframe block, exact loop-filter level |
+| `2` | transform sizes chosen on the exact token rate, every transform size, four-quadrant blocks of the plan also tried merged, four intra modes costed |
+| `3` | the three best motion candidates of a block (reference × mode) given the full evaluation instead of the best by prediction error, the six loop-filter deltas |
+
+No level is slower per frame than the same level of 0.0.16 on the
+clips below (level 3 is new; it is what took longer than the old
+level 2).
 
 **Threads.** Tile columns of an inter frame are planned side by side;
 a keyframe's superblock rows are planned as a wavefront (a superblock
@@ -669,65 +674,91 @@ with a brightness ramp); 448x256, 24 frames, and `mandelbrot` at
 1280x720, 10 frames (two tile columns).
 
 The clip of the original report (#28) — 448x256 `mandelbrot`, 24
-frames, q = 110:
+frames, q = 110, default effort:
 
 | | bytes | PSNR | ms / frame |
 |---|---|---|---|
 | 0.0.15 | 106 502 | 41.29 dB | 158 |
 | 0.0.16 | 77 117 | 41.47 dB | 15.1 |
-| now, effort 1 | 69 487 | 41.87 dB | 14.7 |
-| black-box encoder at 41.87 dB (interpolated) | ≈ 58 600 | 41.87 dB | ≈ 16 |
+| now | 67 482 | 41.33 dB | ≈ 13 |
+| black-box encoder at 41.33 dB (interpolated) | ≈ 54 300 | 41.33 dB | ≈ 16 |
 
-BD-rate (negative = fewer bytes at equal PSNR) and encode time per
-frame over the four quantizers. Each effort is compared with the same
-effort at the start:
+BD-rate (negative = fewer bytes at equal PSNR) of each effort against
+the same effort of 0.0.16 (effort 3 against the old effort 2), and
+CPU time per frame as a fraction of that level's time in 0.0.16 — the
+range over the four quantizers, each cell the least of five runs of
+the two builds taken alternately:
 
-| clip | effort 0 | effort 1 (default) | effort 2 | black-box, ms | black-box vs effort 1 | vs effort 2 |
-|---|---|---|---|---|---|---|
-| mandelbrot | −0.8 %, 7–14 ms (was 10–18) | −15.9 %, 9–20 ms (was 12–25) | −19.7 %, 28–52 ms (was 25–37) | 12–18 | −15.6 % | −11.6 % |
-| testsrc2 | +2.8 %, 6–9 ms (was 10–14) | −22.1 %, 10–13 ms (was 14–16) | −24.5 %, 38–39 ms (was 25–29) | 16–19 | −27.0 % | −23.5 % |
-| pan | −4.1 %, 6–12 ms (was 9–15) | −8.0 %, 9–24 ms (was 12–21) | −10.5 %, 25–61 ms (was 20–31) | 10–27 | −15.4 % | −12.1 % |
-| rotation | −13.7 %, 7–15 ms (was 10–21) | −28.0 %, 10–27 ms (was 13–26) | −31.9 %, 28–71 ms (was 22–36) | 10–57 | −23.8 % | −18.1 % |
-| mandelbrot 720p | −6.9 %, 54–81 ms (was 71–119) | −13.2 %, 76–123 ms (was 96–134) | −18.7 %, 201–308 ms (was 175–226) | 53–70 | −17.1 % | −10.7 % |
-| mean | −4.5 % | −17.4 % | −21.1 % | | −19.8 % | −15.2 % |
-
-(The black-box encoder was −33 % against the start's default on these
-five clips.) Effort 2 is 4–7 % smaller than effort 1 at 2–3 times the
-time; effort 0 is 7–50 % larger at about two thirds of it. Bytes at
-one quality per clip:
-
-| clip, PSNR | start | effort 1 | effort 2 | black-box |
+| clip | effort 0 | effort 1 (default) | effort 2 | effort 3 (new) |
 |---|---|---|---|---|
-| mandelbrot, 41.0 dB | 67 514 | 60 096 | 58 178 | 51 900 |
-| testsrc2, 42.0 dB | 59 758 | 49 277 | 47 528 | 38 816 |
-| pan, 40.0 dB | 13 640 | 12 631 | 12 561 | 11 723 |
-| rotation, 37.5 dB | 24 202 | 16 467 | 15 350 | 12 522 |
-| mandelbrot 720p, 44.0 dB | 105 890 | 91 921 | 86 389 | 79 978 |
+| mandelbrot | −3.7 %, time 0.60–0.66 | −9.8 %, 0.72–0.87 | −17.8 %, 0.48–0.67 | −19.7 % |
+| testsrc2 | −2.2 %, 0.53–0.57 | −21.2 %, 0.66–0.76 | −23.9 %, 0.52–0.55 | −24.5 % |
+| pan | −8.0 %, 0.61–0.65 | −8.9 %, 0.71–0.75 | −9.8 %, 0.43–0.84 | −10.5 % |
+| rotation | −21.7 %, 0.57–0.63 | −24.4 %, 0.65–0.74 | −30.0 %, 0.49–0.71 | −31.9 % |
+| mandelbrot 720p | −7.4 %, 0.65–0.71 | −11.7 %, 0.84–0.92 | −16.1 %, 0.53–0.61 | −18.7 % |
+| mean | −8.6 % | −15.2 % | −19.5 % | −21.1 % |
+
+CPU milliseconds per frame, 0.0.16 → now, at q = 60 / 180 (the slowest
+and the fastest of the four): effort 0: 13–17 → 7–11 and 8–9 → 5–6
+(448x256), 94 → 61 and 61 → 43 (720p); effort 1: 13–22 → 9–16 and
+10–11 → 7–8, 123 → 103 and 85 → 74; effort 2: 31–38 → 16–28 and
+21–27 → 9–14, 217 → 132 and 176 → 93. Effort 3 takes 28–71 ms at
+448x256 and 200–310 at 720p.
+
+The black-box encoder against each level (negative = it is smaller),
+at 10–57 ms per frame (448x256) and 53–70 (720p):
+
+| clip | vs effort 1 | vs effort 2 | vs effort 3 |
+|---|---|---|---|
+| mandelbrot | −21.5 % | −13.8 % | −11.6 % |
+| testsrc2 | −29.2 % | −24.4 % | −23.5 % |
+| pan | −11.3 % | −13.9 % | −12.1 % |
+| rotation | −29.9 % | −21.6 % | −18.1 % |
+| mandelbrot 720p | −18.9 % | −13.6 % | −10.7 % |
+| mean | −22.2 % | −17.5 % | −15.2 % |
+
+(It was −33 % against the default of 0.0.16.) Bytes at one quality
+per clip:
+
+| clip, PSNR | 0.0.16 | effort 1 | effort 2 | effort 3 | black-box |
+|---|---|---|---|---|---|
+| mandelbrot, 41.0 dB | 67 514 | 62 290 | 59 138 | 58 178 | 51 900 |
+| testsrc2, 42.0 dB | 59 758 | 49 717 | 47 911 | 47 528 | 38 816 |
+| pan, 40.0 dB | 13 640 | 12 240 | 12 596 | 12 561 | 11 723 |
+| rotation, 37.5 dB | 24 202 | 16 405 | 15 916 | 15 350 | 12 522 |
+| mandelbrot 720p, 44.0 dB | 105 890 | 93 870 | 88 683 | 86 389 | 79 978 |
 
 A scene cut inside the GOP (12 frames of `mandelbrot` followed by 12
 of `testsrc2`, no keyframe at the cut): intra blocks in the inter
 frames take the frame after the cut from 13 389 bytes at 43.7 dB to
 7 916 bytes at 44.7 dB at q = 100 (−44 % at q = 60, −48 % at q = 140)
 and the clip's BD-rate to **−16.5 %** against the same encoder without
-them (on the four clips above they are worth 0–2 %).
+them, measured with the exact-rate decisions of effort 2 (on the four
+clips above they are worth 0–2 %).
 
-1280x720 on four threads (two tile columns): 57 ms per frame against
-92 on one (the start: 66 against 98), same bytes.
+1280x720 on four threads (two tile columns): 49 ms per frame against
+84 on one (0.0.16: 62 against 96), same bytes.
 
 The decoder is not touched by any of this (1280x720 black-box stream,
 60 frames, serial: 226–230 frames per second before and after).
 `cargo bench --bench encode` times the framework encoder at each
-effort (`framework/effort{0,1,2}_320x192_8f`) next to the batch
+effort (`framework/effort{0,1,2,3}_320x192_8f`) next to the batch
 entries.
 
-What bought what, default effort, mean BD-rate over the four 448x256
-clips against the start, each step on top of the ones before it: token
-rate from the probability bank in the block decisions −2.4 %; the
+What bought what, mean BD-rate over the four 448x256 clips against the
+default of 0.0.16, each step on top of the ones before it and with the
+exact token rate in the transform-size decisions (the present effort
+2 without its merges and extra modes): exact rate −2.4 %; the
 closed-loop keyframe plan −7.2 % (−12 % on keyframes alone); the
 rate-distortion partition search −14.4 %; the wider zero bin and the
-larger coefficient multiplier −17.9 %; intra blocks −18.5 %. The
-speed steps (the forward DCT over all lines at once is the largest,
-15–20 % of the encode time) change no decision.
+larger coefficient multiplier −17.9 %; intra blocks −18.5 %. The exact
+rate costs up to 40 % more time on noisy content at fine quantizers
+(more and smaller transforms get chosen), which is why the default
+keeps the bit estimate there (−15.2 % instead of −17.4 % on the five
+clips) and effort 2 takes it; with only two transform sizes to choose
+from (effort 0) the estimate also gives the smaller streams (−8.6 %
+against −4.5 %). The speed steps (the forward DCT over all lines at
+once is the largest, 15–20 % of the encode time) change no decision.
 Measured and **not** adopted (no gain or a loss on these clips): a
 finer keyframe quantizer than 3/4 of `q` (+0.6 % at 0.6, +4 % at
 0.88), refreshing the long-term reference every 2 / 4 / 8 frames
@@ -735,12 +766,12 @@ finer keyframe quantizer than 3/4 of `q` (+0.6 % at 0.6, +4 % at
 long-term reference (−9 % on the rotation, +4 … +10 % on the two
 synthetic clips), capping the transform size or the block size.
 
-**Black-box decode check of this encoder.** 304 streams — eight pixel
+**Black-box decode check of this encoder.** 384 streams — eight pixel
 formats (4:2:0 / 4:2:2 / 4:4:0 / 4:4:4 at 8 bits, 4:2:0 and 4:2:2 at
 10, 4:2:0 and 4:4:4 at 12), 16x16 / 18x34 / 66x66 / 130x70 / 200x96 /
 448x256 / 776x136, nine frames with two scene cuts, every effort,
 q 40 … 200, `gop` 0 / 2 / 3 / 4, 1–4 threads — decode with the
-black-box decoder to exactly this crate's own decode: 304 / 304.
+black-box decoder to exactly this crate's own decode: 384 / 384.
 
 **Live matrix (round 495).** Ours → a black-box decoder: 996 streams
 — all twelve pixel formats, sizes 1x1 / 2x2 / 8x8 / 16x16 / 17x33 /
@@ -759,7 +790,8 @@ black-box tool on this machine; it stays covered by the staged
 `scaled-reference` and `resized-encoded-gop` fixtures.
 
 **What the encoder still lacks** against the black-box encoder's
-remaining 11–27 % at equal PSNR: rectangular partitions (the planner
+remaining 11–30 % at equal PSNR (22 % on average at the default
+effort): rectangular partitions (the planner
 and the leaf coder work on square blocks), per-frame quantizer
 modulation that pays on every kind of content (the periodic boosted
 frame tried here does not), hidden alt-ref frames on this streaming
@@ -1286,7 +1318,7 @@ row-slice eight-tap horizontal pass, memoised sub-pel descent) took the
 chain from 31.3 to 43.3 fps and the keyframe from 20.4 to 33.9 fps on
 the development machine; the sub-pel refinement's §8.5.2 prediction
 remains the dominant cost. The `framework` group times the framework
-encoder at each effort on eight 320x192 frames (120 / 206 / 460 ms for
-efforts 0 / 1 / 2 here). The batch entries are not slower for the
-framework encoder's rate-distortion work: 73.3 → 68.8 ms (structured
-GOP), 43.7 → 42.5 ms (chain), 15.6 → 15.1 ms (keyframe) across it.
+encoder at each effort on eight 320x192 frames (95 / 189 / 238 / 457 ms
+for efforts 0 / 1 / 2 / 3 here). The batch entries are not slower for
+the framework encoder's rate-distortion work: 73.3 → 70.1 ms (structured
+GOP), 43.7 → 41.0 ms (chain), 15.6 → 15.4 ms (keyframe) across it.

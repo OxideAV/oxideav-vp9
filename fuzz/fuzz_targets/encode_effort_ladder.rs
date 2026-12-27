@@ -58,7 +58,7 @@ fuzz_target!(|data: &[u8]| {
         PixelFormat::Yuv440P,
         PixelFormat::Yuv444P,
     ][(data[4] & 3) as usize];
-    let effort = u32::from((data[4] >> 2) % 3);
+    let effort = u32::from((data[4] >> 2) % 4);
     let gop = u32::from((data[4] >> 4) % 4);
     let n_frames = 2 + (data[5] as usize) % 3;
     let q = 1 + u32::from(data[6]) % 255;

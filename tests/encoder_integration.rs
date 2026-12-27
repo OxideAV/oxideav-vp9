@@ -424,6 +424,42 @@ fn tall_frames_code_the_same_bytes_at_every_thread_count() {
     }
 }
 
+/// Inter frames that follow inter frames — each loop-filter search
+/// starting from the level of the frame before, elected beside the
+/// bitstream assembly when there are threads, with and without the
+/// six deltas — code the same bytes at every thread count, for one
+/// tile column and for two.
+#[test]
+fn inter_chains_code_the_same_bytes_at_every_thread_count() {
+    let chain = |w: usize, h: usize, effort: &str, threads: &str| -> Vec<Vec<u8>> {
+        let mut p = CodecParameters::video(CodecId::new("vp9"));
+        p.width = Some(w as u32);
+        p.height = Some(h as u32);
+        p.pixel_format = Some(PixelFormat::Yuv420P);
+        p.options.insert("effort", effort);
+        p.options.insert("threads", threads);
+        p.options.insert("q", "150");
+        let mut enc = oxideav_vp9::make_encoder(&p).expect("encoder");
+        (0..5)
+            .map(|k| {
+                enc.send_frame(&wide_frame(w, h, k)).expect("send_frame");
+                enc.receive_packet().expect("packet").data
+            })
+            .collect()
+    };
+    for (w, h) in [(328usize, 200usize), (776, 136)] {
+        for effort in ["0", "1", "3"] {
+            let serial = chain(w, h, effort, "1");
+            for t in ["2", "5"] {
+                assert!(
+                    serial == chain(w, h, effort, t),
+                    "{w}x{h} effort={effort} threads={t} changed the stream"
+                );
+            }
+        }
+    }
+}
+
 /// The coded bytes are the same at every thread count — through the
 /// `threads` option and through `set_execution_context` — for the
 /// default tile layout and for explicit ones, and every layout decodes

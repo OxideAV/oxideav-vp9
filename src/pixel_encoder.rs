@@ -5343,7 +5343,18 @@ pub(crate) struct InterEncodeOpts<'a> {
     /// loop-filter header re-assembly) rewrites the stored decisions
     /// instead of searching again.
     pub replay: Option<&'a InterReplay>,
+    /// Work to run beside the bitstream assembly once every block is
+    /// decided, on the frame's reconstruction and per-MI state as the
+    /// planning left them (the loop-filter election of a threaded
+    /// encode). Only a threaded planning pass calls it, and whoever
+    /// supplies it checks the state it was handed against the
+    /// assembler's.
+    pub after_plan: Option<&'a AfterPlan<'a>>,
 }
+
+/// [`InterEncodeOpts::after_plan`].
+pub(crate) type AfterPlan<'a> =
+    dyn Fn(&ReconState, &crate::decode_block::Vp9FrameState) + Sync + 'a;
 
 /// How hard the lossy inter encoder searches. Every setting produces a
 /// conforming stream whose decode equals the encoder's reconstruction;
@@ -7134,24 +7145,55 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
             let mut tokens = std::collections::HashMap::new();
             let mut parts = std::collections::HashMap::new();
             if let Some(wave) = wave {
-                // Superblock rows as a wavefront: a superblock reads
-                // the reconstruction (intra blocks) and the per-MI
-                // state (motion-vector candidates) of its left, above
-                // and above-left neighbours only, so a row runs one
-                // superblock behind the row above. Every superblock
-                // sees exactly what the serial raster order shows it.
+                // Superblocks as a wavefront: a superblock reads the
+                // reconstruction (intra blocks) and the per-MI state
+                // (motion-vector candidates) of its left, above and
+                // above-left neighbours only — and nothing across a
+                // tile-column edge — so it can start once the one to
+                // its left in its tile column and the one above it are
+                // finished. A worker takes whichever superblock is
+                // ready, wherever it is: one that takes long holds back
+                // only the superblocks below and behind it. Every
+                // superblock sees exactly what the serial raster order
+                // shows it.
                 let sb_rows = mi_rows.div_ceil(8) as usize;
-                let sb_cols = mi_cols.div_ceil(8) as usize;
+                let tiles = &wave.tiles;
+                let nt = tiles.len();
                 let mut guard = wave.shared.lock().expect("wavefront state");
-                while let Some(sr) = (0..sb_rows).find(|&r| !guard.taken[r]) {
-                    guard.taken[sr] = true;
-                    for sc in 0..sb_cols {
-                        while sr > 0 && guard.done[sr - 1] < (sc + 1).min(sb_cols) {
-                            guard = wave.wake.wait(guard).expect("wavefront state");
+                loop {
+                    // The first superblock that can start: the next
+                    // one of a (row, tile column) with none in flight,
+                    // whose neighbour above is finished.
+                    let mut pick = None;
+                    let mut open = false;
+                    'scan: for sr in 0..sb_rows {
+                        for (t, &(first, width)) in tiles.iter().enumerate() {
+                            let u = sr * nt + t;
+                            let k = guard.started[u];
+                            if k >= width {
+                                continue;
+                            }
+                            open = true;
+                            if k == guard.done[u]
+                                && (sr == 0 || guard.done[u - nt] >= (k + 1).min(width))
+                            {
+                                pick = Some((sr, first + k, u));
+                                break 'scan;
+                            }
                         }
+                    }
+                    let Some((sr, sc, u)) = pick else {
+                        if !open {
+                            break;
+                        }
+                        guard = wave.wake.wait(guard).expect("wavefront state");
+                        continue;
+                    };
+                    guard.started[u] += 1;
+                    {
+                        let g = &*guard;
+                        copy_sb_borders(&g.recon, &mut work.borrow_mut(), sr, sc, ssx, ssy);
                         if sr > 0 {
-                            let g = &*guard;
-                            copy_sb_borders(&g.recon, &mut work.borrow_mut(), sr, sc, ssx, ssy);
                             let c0 = (sc * 8).saturating_sub(8) as u32;
                             let c1 = ((sc * 8 + 16) as u32).min(mi_cols);
                             copy_state_cells(
@@ -7161,32 +7203,41 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                                 c0..c1,
                             );
                         }
-                        drop(guard);
-                        let sub = tree.node(
-                            (sr * 8) as u32,
-                            (sc * 8) as u32,
-                            crate::residual::BLOCK_64X64,
-                            None,
-                        );
-                        leaves.extend(sub.leaves);
-                        tokens.extend(sub.tokens);
-                        parts.extend(sub.partitions);
-                        guard = wave.shared.lock().expect("wavefront state");
-                        {
-                            let g = &mut *guard;
-                            copy_sb(&work.borrow(), &mut g.recon, sr, sc, ssx, ssy);
+                        if sc > 0 {
                             let r1 = ((sr * 8 + 8) as u32).min(mi_rows);
-                            let c1 = ((sc * 8 + 8) as u32).min(mi_cols);
                             copy_state_cells(
-                                &tree.state,
-                                &mut g.state,
+                                &g.state,
+                                &mut tree.state,
                                 (sr * 8) as u32..r1,
-                                (sc * 8) as u32..c1,
+                                (sc * 8 - 8) as u32..(sc * 8) as u32,
                             );
-                            g.done[sr] = sc + 1;
                         }
-                        wave.wake.notify_all();
                     }
+                    drop(guard);
+                    let sub = tree.node(
+                        (sr * 8) as u32,
+                        (sc * 8) as u32,
+                        crate::residual::BLOCK_64X64,
+                        None,
+                    );
+                    leaves.extend(sub.leaves);
+                    tokens.extend(sub.tokens);
+                    parts.extend(sub.partitions);
+                    guard = wave.shared.lock().expect("wavefront state");
+                    {
+                        let g = &mut *guard;
+                        copy_sb(&work.borrow(), &mut g.recon, sr, sc, ssx, ssy);
+                        let r1 = ((sr * 8 + 8) as u32).min(mi_rows);
+                        let c1 = ((sc * 8 + 8) as u32).min(mi_cols);
+                        copy_state_cells(
+                            &tree.state,
+                            &mut g.state,
+                            (sr * 8) as u32..r1,
+                            (sc * 8) as u32..c1,
+                        );
+                        g.done[u] += 1;
+                    }
+                    wave.wake.notify_all();
                 }
                 drop(guard);
             } else {
@@ -7239,6 +7290,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
     let tile_cols = 1usize << tile_cols_log2;
     let workers = tuning.threads.min(tile_cols);
     let mut rd_partitions: Option<InterPartitionMap> = None;
+    let mut planned_state: Option<crate::decode_block::Vp9FrameState> = None;
     let wave_workers = tuning.threads.min(mi_rows.div_ceil(8) as usize);
     let (leaves, tokens, recon, mut first) = if wave_workers > 1
         && seg_election.is_none()
@@ -7251,10 +7303,19 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
             shared: std::sync::Mutex::new(InterWaveShared {
                 recon: ReconState::new(mi_cols, mi_rows, ssx, ssy, bit_depth),
                 state: crate::decode_block::Vp9FrameState::new(mi_rows, mi_cols),
-                done: vec![0; sb_rows],
-                taken: vec![false; sb_rows],
+                started: vec![0; sb_rows * tile_cols],
+                done: vec![0; sb_rows * tile_cols],
             }),
             wake: std::sync::Condvar::new(),
+            tiles: (0..tile_cols as u32)
+                .map(|t| {
+                    let first =
+                        crate::partition::get_tile_offset(t, mi_cols, tile_cols_log2) as usize / 8;
+                    let end = crate::partition::get_tile_offset(t + 1, mi_cols, tile_cols_log2)
+                        .div_ceil(8) as usize;
+                    (first, end - first)
+                })
+                .collect(),
         };
         let passes: Vec<Result<InterPass, Error>> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..wave_workers)
@@ -7275,8 +7336,9 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
             parts.extend(pass.partitions.unwrap_or_default());
         }
         rd_partitions = Some(parts);
-        let recon = wave.shared.into_inner().expect("wavefront state").recon;
-        (leaves, tokens, recon, None)
+        let shared = wave.shared.into_inner().expect("wavefront state");
+        planned_state = Some(shared.state);
+        (leaves, tokens, shared.recon, None)
     } else if workers > 1 && seg_election.is_none() {
         // One pass per tile column, `workers` at a time.
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -7362,30 +7424,43 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
         interp_filter_switchable: hdr.interpolation_filter == crate::mode_info::SWITCHABLE,
         allow_high_precision_mv: hdr.allow_high_precision_mv,
     };
-    let (bytes, state, counts, coding) = assemble_with_entropy(opts.entropy, gates, |fe| {
-        if let Some(done) = first.take() {
-            return Ok(done);
-        }
-        let mut stored_planner: Box<InterTreePlanner<'_>> =
-            Box::new(|r: u32, c: u32, _subsize: u8, _state| -> InterTreeLeaf {
-                *leaves.get(&(r, c)).expect("a pass planned this leaf")
-            });
-        let mut stored_coeffs: Box<FrameCoefSource<'_>> = Box::new(
-            |_mi_r: u32, _mi_c: u32, plane: usize, sx: u32, sy: u32, _b: usize| -> Vec<i64> {
-                tokens
-                    .get(&(plane, sx, sy))
-                    .cloned()
-                    .expect("a pass coded this block")
-            },
-        );
-        crate::frame_writer::assemble_inter_frame_tree_ctx(
-            hdr,
-            &plan,
-            &mut *stored_planner,
-            &mut *stored_coeffs,
-            Some(fe),
-        )
-    })?;
+    let mut assemble = || {
+        assemble_with_entropy(opts.entropy, gates, |fe| {
+            if let Some(done) = first.take() {
+                return Ok(done);
+            }
+            let mut stored_planner: Box<InterTreePlanner<'_>> =
+                Box::new(|r: u32, c: u32, _subsize: u8, _state| -> InterTreeLeaf {
+                    *leaves.get(&(r, c)).expect("a pass planned this leaf")
+                });
+            let mut stored_coeffs: Box<FrameCoefSource<'_>> = Box::new(
+                |_mi_r: u32, _mi_c: u32, plane: usize, sx: u32, sy: u32, _b: usize| -> Vec<i64> {
+                    tokens
+                        .get(&(plane, sx, sy))
+                        .cloned()
+                        .expect("a pass coded this block")
+                },
+            );
+            crate::frame_writer::assemble_inter_frame_tree_ctx(
+                hdr,
+                &plan,
+                &mut *stored_planner,
+                &mut *stored_coeffs,
+                Some(fe),
+            )
+        })
+    };
+    let (bytes, state, counts, coding) = match (opts.after_plan, planned_state.as_ref()) {
+        (Some(side), Some(planned)) => std::thread::scope(|scope| {
+            let beside = scope.spawn(|| side(&recon, planned));
+            let out = assemble();
+            beside
+                .join()
+                .expect("the work beside the assembly panicked");
+            out
+        })?,
+        _ => assemble()?,
+    };
     if let Some(store) = replay {
         *store.0.borrow_mut() = Some(InterReplayData {
             partitions: plan.partitions,
@@ -7433,19 +7508,25 @@ type TokenCache = std::collections::HashMap<(usize, u32, u32), Vec<i64>>;
 struct InterWaveShared {
     recon: ReconState,
     state: crate::decode_block::Vp9FrameState,
+    /// Per (superblock row, tile column): superblocks taken and
+    /// superblocks finished, counted from the tile column's first.
+    started: Vec<usize>,
     done: Vec<usize>,
-    taken: Vec<bool>,
 }
 
-/// [`InterWaveShared`] with its lock and wake-up.
+/// [`InterWaveShared`] with its lock and wake-up, and the first
+/// superblock column and the width in superblocks of every tile
+/// column.
 struct InterWave {
     shared: std::sync::Mutex<InterWaveShared>,
     wake: std::sync::Condvar,
+    tiles: Vec<(usize, usize)>,
 }
 
 /// Copy the samples superblock `(sr, sc)` reads from its neighbours —
 /// the row above it (from the above-left corner to the end of the
-/// superblock above-right) and the column to its left.
+/// superblock above-right; the part above-right may not be finished,
+/// and no prediction reads it) and the column to its left.
 fn copy_sb_borders(
     from: &ReconState,
     to: &mut ReconState,
@@ -8874,6 +8955,122 @@ fn finish_frame_with_filter_deltas(
     Ok((bytes, recon))
 }
 
+/// The loop-filter parameters elected for a frame by
+/// [`finish_frame_with_filter_bracket`]'s search, with the per-MI
+/// arrays the search read (when it ran beside the frame's assembly,
+/// on the planning's state) and, optionally, the filtered planes.
+pub(crate) struct LfElected {
+    level: u8,
+    ref_deltas: [i8; 4],
+    mode_deltas: [i8; 2],
+    filtered: Option<[Plane; 3]>,
+    seen: Option<Box<[Vec<u8>; 5]>>,
+    seen_refs: Vec<i32>,
+}
+
+impl LfElected {
+    /// Run the election on `recon` / `state`: the level by the
+    /// bracketing descent from `last_level`, the six deltas when
+    /// `deltas` is set (else the persistent ones). With `keep` the
+    /// state arrays the §8.8 process reads are recorded and the
+    /// filtered planes produced.
+    #[allow(clippy::too_many_arguments)]
+    fn elect(
+        hdr: &Vp9FrameHeader,
+        recon: &ReconState,
+        state: &crate::decode_block::Vp9FrameState,
+        targets: &[Plane; 3],
+        vis_w: usize,
+        vis_h: usize,
+        persist: LfDeltaState,
+        deltas: bool,
+        coarse: bool,
+        threads: usize,
+        last_level: Option<u8>,
+        keep: bool,
+    ) -> Self {
+        use crate::recon_filter::{
+            elect_filter_level_bracket, elect_lf_deltas_threaded,
+            filter_reconstruction_with_deltas_threaded,
+        };
+        let level = elect_filter_level_bracket(
+            recon,
+            state,
+            hdr,
+            targets,
+            vis_w,
+            vis_h,
+            persist.ref_deltas,
+            persist.mode_deltas,
+            threads,
+            if coarse { 4 } else { 1 },
+            last_level,
+        );
+        let mut hdr2 = *hdr;
+        hdr2.loop_filter.level = level;
+        let (ref_deltas, mode_deltas) = if deltas && level != 0 {
+            elect_lf_deltas_threaded(
+                recon,
+                state,
+                &hdr2,
+                targets,
+                vis_w,
+                vis_h,
+                persist.ref_deltas,
+                persist.mode_deltas,
+                threads,
+            )
+        } else {
+            (persist.ref_deltas, persist.mode_deltas)
+        };
+        let filtered = (keep && level != 0).then(|| {
+            let mut out = recon.clone();
+            filter_reconstruction_with_deltas_threaded(
+                &mut out,
+                state,
+                &hdr2,
+                ref_deltas,
+                mode_deltas,
+                threads,
+            );
+            out.planes
+        });
+        Self {
+            level,
+            ref_deltas,
+            mode_deltas,
+            filtered,
+            seen: keep.then(|| {
+                Box::new([
+                    state.mi_sizes.clone(),
+                    state.tx_sizes.clone(),
+                    state.skips.clone(),
+                    state.y_modes.clone(),
+                    state.segment_ids.clone(),
+                ])
+            }),
+            seen_refs: if keep {
+                state.ref_frames.clone()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    /// Whether the election read exactly the §8.8 inputs of `state`
+    /// (the assembler's per-MI arrays).
+    fn planned_on(&self, state: &crate::decode_block::Vp9FrameState) -> bool {
+        self.seen.as_ref().is_some_and(|seen| {
+            seen[0] == state.mi_sizes
+                && seen[1] == state.tx_sizes
+                && seen[2] == state.skips
+                && seen[3] == state.y_modes
+                && seen[4] == state.segment_ids
+                && self.seen_refs == state.ref_frames
+        })
+    }
+}
+
 /// [`finish_frame_with_filter_deltas`] with the level elected by the
 /// bracketing descent of
 /// [`crate::recon_filter::elect_filter_level_bracket`] (about a dozen
@@ -8895,48 +9092,42 @@ fn finish_frame_with_filter_bracket(
     coarse: bool,
     threads: usize,
     last_level: &mut Option<u8>,
+    pre: Option<LfElected>,
     re_encode: impl FnOnce(
         &Vp9FrameHeader,
     )
         -> Result<(Vec<u8>, ReconState, crate::decode_block::Vp9FrameState), Error>,
 ) -> Result<(Vec<u8>, ReconState), Error> {
-    use crate::recon_filter::{
-        elect_filter_level_bracket, elect_lf_deltas, filter_reconstruction_with_deltas,
+    let elected = match pre.filter(|p| p.planned_on(&state0)) {
+        Some(p) => p,
+        None => LfElected::elect(
+            hdr,
+            &recon0,
+            &state0,
+            targets,
+            vis_w,
+            vis_h,
+            *persist,
+            deltas,
+            coarse,
+            threads,
+            *last_level,
+            false,
+        ),
     };
-
-    let level = elect_filter_level_bracket(
-        &recon0,
-        &state0,
-        hdr,
-        targets,
-        vis_w,
-        vis_h,
-        persist.ref_deltas,
-        persist.mode_deltas,
-        threads,
-        if coarse { 4 } else { 1 },
-        *last_level,
-    );
+    let LfElected {
+        level,
+        ref_deltas,
+        mode_deltas,
+        filtered,
+        ..
+    } = elected;
     *last_level = Some(level);
     if level == 0 {
         return Ok((bytes0, recon0));
     }
     let mut hdr2 = *hdr;
     hdr2.loop_filter.level = level;
-    let (ref_deltas, mode_deltas) = if deltas {
-        elect_lf_deltas(
-            &recon0,
-            &state0,
-            &hdr2,
-            targets,
-            vis_w,
-            vis_h,
-            persist.ref_deltas,
-            persist.mode_deltas,
-        )
-    } else {
-        (persist.ref_deltas, persist.mode_deltas)
-    };
     let mut any_update = false;
     for (i, slot) in hdr2.loop_filter.ref_deltas.iter_mut().enumerate() {
         if ref_deltas[i] != persist.ref_deltas[i] {
@@ -8963,7 +9154,17 @@ fn finish_frame_with_filter_bracket(
         Some(bytes) => (bytes, recon0, state0),
         None => re_encode(&hdr2)?,
     };
-    filter_reconstruction_with_deltas(&mut recon, &state, &hdr2, ref_deltas, mode_deltas);
+    match filtered {
+        Some(planes) => recon.planes = planes,
+        None => crate::recon_filter::filter_reconstruction_with_deltas_threaded(
+            &mut recon,
+            &state,
+            &hdr2,
+            ref_deltas,
+            mode_deltas,
+            threads,
+        ),
+    }
     persist.ref_deltas = ref_deltas;
     persist.mode_deltas = mode_deltas;
     Ok((bytes, recon))
@@ -9540,6 +9741,7 @@ impl LossyGopEncoder {
                     self.tuning.lf == LfSearch::CoarseLevel,
                     self.tuning.threads,
                     &mut self.last_lf_level,
+                    None,
                     encode_kf,
                 )?
             };
@@ -9643,6 +9845,30 @@ impl LossyGopEncoder {
         let stash = EntropyStash::default();
         let tuning = self.tuning;
         let replay = InterReplay::default();
+        // A threaded encode elects the loop filter beside the
+        // bitstream assembly, on the per-MI state the planning left
+        // (checked against the assembler's afterwards).
+        let lf_beside = chained && tuning.lf != LfSearch::Exhaustive && tuning.threads > 1;
+        let lf_pre: std::sync::Mutex<Option<LfElected>> = std::sync::Mutex::new(None);
+        let (lf_persist, lf_last) = (self.lf_persist, self.last_lf_level);
+        let hdr_first = hdr;
+        let elect_beside = |recon: &ReconState, state: &crate::decode_block::Vp9FrameState| {
+            let elected = LfElected::elect(
+                &hdr_first,
+                recon,
+                state,
+                targets,
+                w,
+                h,
+                lf_persist,
+                tuning.lf == LfSearch::LevelAndDeltas,
+                tuning.lf == LfSearch::CoarseLevel,
+                tuning.threads - 1,
+                lf_last,
+                true,
+            );
+            *lf_pre.lock().expect("loop-filter election") = Some(elected);
+        };
         let re_encode = |hdr2: &Vp9FrameHeader| {
             encode_pframe_lossy_tree_motion_opts(
                 hdr2,
@@ -9659,6 +9885,7 @@ impl LossyGopEncoder {
                     entropy: adaptive.then_some(&eopts),
                     tuning,
                     replay: Some(&replay),
+                    after_plan: if lf_beside { Some(&elect_beside) } else { None },
                     ..InterEncodeOpts::default()
                 },
             )
@@ -9687,6 +9914,7 @@ impl LossyGopEncoder {
                 tuning.lf == LfSearch::CoarseLevel,
                 tuning.threads,
                 &mut self.last_lf_level,
+                lf_pre.lock().expect("loop-filter election").take(),
                 re_encode,
             )?
         } else if chained {
@@ -17934,7 +18162,7 @@ mod entropy_mirror_tests {
                 for x in 0..w {
                     let v: i32 = if cut {
                         // Flat regions with sharp vertical bars.
-                        if (x / 11 + k) % 3 == 0 {
+                        if (x / 11 + k).is_multiple_of(3) {
                             210
                         } else {
                             40 + (y as i32 / 24) * 30

@@ -44,12 +44,11 @@
 //! `loop_filter_params( )` fixed-width `filter_level` field.
 
 use crate::decode_block::Vp9FrameState;
-use crate::frame_loop_filter::{CurrFrame, frame_loop_filter};
 use crate::header::Vp9FrameHeader;
 use crate::intra::Plane;
 use crate::loop_filter::{MAX_LOOP_FILTER, loop_filter_frame_init, resolve_lf_deltas};
 use crate::pixel_encoder::ReconState;
-use crate::superblock_loop_filter::{SuperblockFilterFrame, SuperblockFilterPlane};
+use crate::superblock_loop_filter::SuperblockFilterFrame;
 
 /// Borrow-free per-MI copies of the [`Vp9FrameState`] columns the §8.8
 /// processes read, in the exact shapes [`SuperblockFilterFrame`] wants
@@ -74,16 +73,357 @@ impl FilterMiArrays {
     }
 }
 
+/// What one §8.8 pass over a reconstruction delivers.
+enum FilterSink<'a> {
+    /// The filtered samples, written back.
+    Write,
+    /// The visible-extent squared error of the filtered samples
+    /// against these source planes (`vis_w x vis_h` luma samples).
+    Sse(&'a [Plane; 3], usize, usize),
+}
+
+/// What one worker of a pass hands back: its squared error and the
+/// filtered bands (by superblock row) it kept.
+type RowsDone = (u64, Vec<(usize, [Vec<u16>; 3])>);
+
+/// The rows between two superblock rows of a pass: the bottom
+/// [`HALO`] rows of the upper one, final as far as it is concerned,
+/// for the superblock columns it has `published`.
+struct RowBoundary {
+    rows: [Vec<u16>; 3],
+    published: usize,
+}
+
+/// The §8.8 raster over the three planes `src`, superblock rows as a
+/// wavefront on up to `threads` workers: a superblock's calls read and
+/// write its own samples and the [`HALO`] rows above it, which are
+/// final once the row above has finished the superblock one column to
+/// the right, so every call sees exactly the samples the serial raster
+/// shows it (the reasoning of the decoder's row jobs). Each row works
+/// on a private copy of its rows and receives the rows above it
+/// through a [`RowBoundary`]; `sink` says what becomes of the result.
+/// Returns the squared error for [`FilterSink::Sse`], else 0.
+fn filter_rows(
+    src: &[Plane; 3],
+    arrays: &FilterMiArrays,
+    state: &Vp9FrameState,
+    hdr: &Vp9FrameHeader,
+    lvl_lookup: &crate::loop_filter::LvlLookup,
+    threads: usize,
+    sink: FilterSink<'_>,
+) -> (u64, Vec<[Vec<u16>; 3]>) {
+    use crate::frame_buf::{HALO, band_rows};
+    use crate::superblock_loop_filter::{LfRowCells, PlaneWindow, superblock_loop_filter_cells};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+
+    let (ssx, ssy) = (
+        hdr.color_config.subsampling_x,
+        hdr.color_config.subsampling_y,
+    );
+    let (mi_rows, mi_cols) = (state.mi_rows, state.mi_cols);
+    let cols = mi_cols as usize;
+    let sb_rows = mi_rows.div_ceil(8) as usize;
+    let sb_cols = mi_cols.div_ceil(8) as usize;
+    // Per plane: width, height, log2 rows per band, log2 columns per
+    // superblock.
+    let geom: [(usize, usize, u32, u32); 3] = std::array::from_fn(|p| {
+        let (sx, sy) = (u32::from(p > 0 && ssx), u32::from(p > 0 && ssy));
+        (src[p].width(), src[p].height(), 6 - sy, 6 - sx)
+    });
+    let boundaries: Vec<(Mutex<RowBoundary>, Condvar)> = (0..sb_rows.saturating_sub(1))
+        .map(|_| {
+            (
+                Mutex::new(RowBoundary {
+                    rows: std::array::from_fn(|p| vec![0u16; HALO * geom[p].0]),
+                    published: 0,
+                }),
+                Condvar::new(),
+            )
+        })
+        .collect();
+    let next = AtomicUsize::new(0);
+    let keep = matches!(sink, FilterSink::Write);
+
+    let row_job = |r: usize| -> (u64, [Vec<u16>; 3]) {
+        let base = r * 8 * cols;
+        let frame = SuperblockFilterFrame {
+            mi_sizes: &state.mi_sizes[base..],
+            tx_sizes: &state.tx_sizes[base..],
+            skips: &arrays.skips[base..],
+            ref_frames_0: &arrays.ref_frames_0[base..],
+            y_modes: &state.y_modes[base..],
+            segment_ids: &state.segment_ids[base..],
+            mi_cols,
+            mi_rows,
+            subsampling_x: u8::from(ssx),
+            subsampling_y: u8::from(ssy),
+            loop_filter_sharpness: hdr.loop_filter.sharpness,
+            bit_depth: hdr.color_config.bit_depth,
+            lvl_lookup,
+        };
+        let cells = LfRowCells::new(&frame, (r * 8) as u32);
+        // Each plane: HALO rows for the band above, then this band.
+        let mut band: [Vec<u16>; 3] = std::array::from_fn(|p| {
+            let (w, h, shift, _) = geom[p];
+            let own = band_rows(h, shift, r);
+            let y0 = r << shift;
+            let mut buf = vec![0u16; (HALO + own) * w];
+            buf[HALO * w..].copy_from_slice(&src[p].samples()[y0 * w..(y0 + own) * w]);
+            buf
+        });
+        let col_range = |p: usize, c: usize| -> (usize, usize) {
+            let (w, _, _, sbw) = geom[p];
+            ((c << sbw).min(w), ((c + 1) << sbw).min(w))
+        };
+        let publish = |band: &[Vec<u16>; 3], c: usize, published: usize| {
+            let (lock, wake) = &boundaries[r];
+            let mut b = lock.lock().expect("filter row boundary");
+            for p in 0..3 {
+                let (w, h, shift, _) = geom[p];
+                let own = band_rows(h, shift, r);
+                let (x0, x1) = col_range(p, c);
+                for k in 0..HALO {
+                    b.rows[p][k * w + x0..k * w + x1]
+                        .copy_from_slice(&band[p][(own + k) * w + x0..(own + k) * w + x1]);
+                }
+            }
+            b.published = published;
+            drop(b);
+            wake.notify_all();
+        };
+        for c in 0..sb_cols {
+            if r > 0 {
+                let (lock, wake) = &boundaries[r - 1];
+                let mut b = lock.lock().expect("filter row boundary");
+                while b.published <= c {
+                    b = wake.wait(b).expect("filter row boundary");
+                }
+                for p in 0..3 {
+                    let (w, ..) = geom[p];
+                    let (x0, x1) = col_range(p, c);
+                    for k in 0..HALO {
+                        band[p][k * w + x0..k * w + x1]
+                            .copy_from_slice(&b.rows[p][k * w + x0..k * w + x1]);
+                    }
+                }
+            }
+            for p in 0..3 {
+                let (w, h, shift, _) = geom[p];
+                let own = band_rows(h, shift, r);
+                let mut window = if r == 0 {
+                    PlaneWindow {
+                        data: &mut band[p][HALO * w..],
+                        stride: w,
+                        width: w,
+                        height: own,
+                        y_origin: 0,
+                    }
+                } else {
+                    PlaneWindow {
+                        data: &mut band[p][..],
+                        stride: w,
+                        width: w,
+                        height: HALO + own,
+                        y_origin: (r << shift) - HALO,
+                    }
+                };
+                for pass in 0..2u8 {
+                    superblock_loop_filter_cells(
+                        &mut window,
+                        &cells,
+                        p as u8,
+                        pass,
+                        (r * 8) as u32,
+                        (c * 8) as u32,
+                    );
+                }
+            }
+            if c > 0 && r + 1 < sb_rows {
+                publish(&band, c - 1, c);
+            }
+        }
+        if r + 1 < sb_rows {
+            publish(&band, sb_cols - 1, sb_cols);
+        }
+        // The rows this job leaves final: the band above's last HALO
+        // rows (its halo) and its own rows short of its last HALO,
+        // which the row below finishes.
+        let mut sse = 0u64;
+        if let FilterSink::Sse(targets, vis_w, vis_h) = sink {
+            for p in 0..3 {
+                let (w, h, shift, _) = geom[p];
+                let own = band_rows(h, shift, r);
+                let y0 = r << shift;
+                let (vw, vh) = if p == 0 {
+                    (vis_w, vis_h)
+                } else {
+                    (
+                        (vis_w + usize::from(ssx)) >> usize::from(ssx),
+                        (vis_h + usize::from(ssy)) >> usize::from(ssy),
+                    )
+                };
+                let first = if r > 0 { y0 - HALO } else { 0 };
+                let last = if r + 1 < sb_rows {
+                    y0 + own - HALO
+                } else {
+                    y0 + own
+                };
+                let t = targets[p].samples();
+                for y in first..last.min(vh) {
+                    let k = y + HALO - y0;
+                    sse += row_sse(&band[p][k * w..k * w + vw], &t[y * w..y * w + vw]);
+                }
+            }
+        }
+        (sse, band)
+    };
+    let worker = || -> RowsDone {
+        let mut sse = 0u64;
+        let mut bands = Vec::new();
+        loop {
+            let r = next.fetch_add(1, Ordering::Relaxed);
+            if r >= sb_rows {
+                break;
+            }
+            let (s, band) = row_job(r);
+            sse += s;
+            if keep {
+                bands.push((r, band));
+            }
+        }
+        (sse, bands)
+    };
+    let workers = threads.clamp(1, sb_rows.max(1));
+    let parts: Vec<RowsDone> = if workers > 1 {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (1..workers).map(|_| scope.spawn(worker)).collect();
+            let mine = worker();
+            std::iter::once(mine)
+                .chain(
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("filter row worker panicked")),
+                )
+                .collect()
+        })
+    } else {
+        vec![worker()]
+    };
+    let mut sse = 0u64;
+    let mut bands: Vec<[Vec<u16>; 3]> = Vec::new();
+    if keep {
+        bands.resize_with(sb_rows, Default::default);
+    }
+    for (s, part) in parts {
+        sse += s;
+        for (r, band) in part {
+            bands[r] = band;
+        }
+    }
+    (sse, bands)
+}
+
+/// Squared error of two equal-length sample rows.
+#[inline]
+fn row_sse(a: &[u16], b: &[u16]) -> u64 {
+    let mut s = 0u64;
+    for (ca, cb) in a.chunks(64).zip(b.chunks(64)) {
+        let mut part = 0u32;
+        for (&x, &y) in ca.iter().zip(cb) {
+            let d = u32::from(x.abs_diff(y));
+            part += d * d;
+        }
+        s += u64::from(part);
+    }
+    s
+}
+
 /// Run the three-plane §8.8 raster over `planes` in place at the given
-/// `LvlLookup` — the shared kernel under [`filter_reconstruction`] and
-/// the election's per-candidate probes.
-fn run_filter(
+/// `LvlLookup` — the kernel under [`filter_reconstruction`] — on up to
+/// `threads` workers (the samples do not depend on the count).
+fn run_filter_threaded(
+    planes: &mut [Plane; 3],
+    arrays: &FilterMiArrays,
+    state: &Vp9FrameState,
+    hdr: &Vp9FrameHeader,
+    lvl_lookup: &crate::loop_filter::LvlLookup,
+    threads: usize,
+) {
+    use crate::frame_buf::{HALO, band_rows};
+    let (_, bands) = filter_rows(
+        planes,
+        arrays,
+        state,
+        hdr,
+        lvl_lookup,
+        threads,
+        FilterSink::Write,
+    );
+    let sb_rows = bands.len();
+    let (ssx, ssy) = (
+        hdr.color_config.subsampling_x,
+        hdr.color_config.subsampling_y,
+    );
+    for (r, band) in bands.iter().enumerate() {
+        for (p, plane) in planes.iter_mut().enumerate() {
+            let shift = 6 - u32::from(p > 0 && ssy);
+            let _ = ssx;
+            let (w, h) = (plane.width(), plane.height());
+            let own = band_rows(h, shift, r);
+            let y0 = r << shift;
+            let first = if r > 0 { y0 - HALO } else { 0 };
+            let last = if r + 1 < sb_rows {
+                y0 + own - HALO
+            } else {
+                y0 + own
+            };
+            let k0 = first + HALO - y0;
+            plane.samples_mut()[first * w..last * w]
+                .copy_from_slice(&band[p][k0 * w..(k0 + last - first) * w]);
+        }
+    }
+}
+
+/// The visible-extent squared error against `targets` of `planes`
+/// filtered at `lvl_lookup` (`planes` are not modified) — one probe of
+/// the filter elections.
+#[allow(clippy::too_many_arguments)]
+fn probe_filter_sse(
+    planes: &[Plane; 3],
+    arrays: &FilterMiArrays,
+    state: &Vp9FrameState,
+    hdr: &Vp9FrameHeader,
+    lvl_lookup: &crate::loop_filter::LvlLookup,
+    targets: &[Plane; 3],
+    vis_w: usize,
+    vis_h: usize,
+    threads: usize,
+) -> u64 {
+    filter_rows(
+        planes,
+        arrays,
+        state,
+        hdr,
+        lvl_lookup,
+        threads,
+        FilterSink::Sse(targets, vis_w, vis_h),
+    )
+    .0
+}
+
+/// The §8.8 raster through the public whole-frame driver over `i32`
+/// sample views: the reference the row engine is checked against.
+#[cfg(test)]
+fn run_filter_reference(
     planes: &mut [Plane; 3],
     arrays: &FilterMiArrays,
     state: &Vp9FrameState,
     hdr: &Vp9FrameHeader,
     lvl_lookup: &crate::loop_filter::LvlLookup,
 ) {
+    use crate::frame_loop_filter::{CurrFrame, frame_loop_filter};
+    use crate::superblock_loop_filter::SuperblockFilterPlane;
     let [y, u, v] = planes;
     let (y_w, y_h) = (y.width(), y.height());
     let (u_w, u_h) = (u.width(), u.height());
@@ -103,7 +443,6 @@ fn run_filter(
         bit_depth: hdr.color_config.bit_depth,
         lvl_lookup,
     };
-    // The public §8.8 driver works on `i32` sample views.
     let widen = |p: &Plane| -> Vec<i32> { p.samples().iter().map(|&s| i32::from(s)).collect() };
     let (mut yd, mut ud, mut vd) = (widen(y), widen(u), widen(v));
     {
@@ -182,13 +521,26 @@ pub(crate) fn filter_reconstruction_with_deltas(
     ref_deltas: [i8; 4],
     mode_deltas: [i8; 2],
 ) {
+    filter_reconstruction_with_deltas_threaded(recon, state, hdr, ref_deltas, mode_deltas, 1);
+}
+
+/// [`filter_reconstruction_with_deltas`] on up to `threads` workers
+/// (the samples do not depend on the count).
+pub(crate) fn filter_reconstruction_with_deltas_threaded(
+    recon: &mut ReconState,
+    state: &Vp9FrameState,
+    hdr: &Vp9FrameHeader,
+    ref_deltas: [i8; 4],
+    mode_deltas: [i8; 2],
+    threads: usize,
+) {
     if hdr.loop_filter.level == 0 {
         return;
     }
     let lvl_lookup =
         loop_filter_frame_init(&hdr.loop_filter, &hdr.segmentation, ref_deltas, mode_deltas);
     let arrays = FilterMiArrays::from_state(state);
-    run_filter(&mut recon.planes, &arrays, state, hdr, &lvl_lookup);
+    run_filter_threaded(&mut recon.planes, &arrays, state, hdr, &lvl_lookup, threads);
 }
 
 /// Sample-squared error of `planes` against `targets` over the visible
@@ -214,11 +566,12 @@ fn visible_sse(
                 (vis_h + usize::from(ssy)) >> usize::from(ssy),
             )
         };
+        let (pw, tw) = (p.width(), t.width());
         for y in 0..h {
-            for x in 0..w {
-                let d = i64::from(p.get(x, y)) - i64::from(t.get(x, y));
-                sse += (d * d) as u64;
-            }
+            sse += row_sse(
+                &p.samples()[y * pw..y * pw + w],
+                &t.samples()[y * tw..y * tw + w],
+            );
         }
     }
     sse
@@ -321,9 +674,17 @@ pub(crate) fn elect_filter_params_at(
             ref_deltas,
             mode_deltas,
         );
-        let mut probe = recon.planes.clone();
-        run_filter(&mut probe, &arrays, state, cand_hdr, &lvl_lookup);
-        visible_sse(&probe, targets, vis_w, vis_h, ssx, ssy)
+        probe_filter_sse(
+            &recon.planes,
+            &arrays,
+            state,
+            cand_hdr,
+            &lvl_lookup,
+            targets,
+            vis_w,
+            vis_h,
+            1,
+        )
     };
 
     // Stage 1 — level sweep at the header's sharpness. Level 0: §8.1
@@ -398,25 +759,22 @@ pub(crate) fn elect_filter_level_bracket(
             ref_deltas,
             mode_deltas,
         );
-        let mut probe = recon.planes.clone();
-        run_filter(&mut probe, &arrays, state, &cand_hdr, &lvl_lookup);
-        visible_sse(&probe, targets, vis_w, vis_h, ssx, ssy)
+        probe_filter_sse(
+            &recon.planes,
+            &arrays,
+            state,
+            &cand_hdr,
+            &lvl_lookup,
+            targets,
+            vis_w,
+            vis_h,
+            threads,
+        )
     };
-    // The two candidates of a step are independent probes: with a
-    // thread to spare they run side by side (the comparisons that
-    // follow are the same either way).
     let max = MAX_LOOP_FILTER;
     let probe_pair = |a: i32, b: i32| -> [Option<u64>; 2] {
         let ok = |l: i32| (1..=max).contains(&l);
-        if threads > 1 && ok(a) && ok(b) {
-            std::thread::scope(|scope| {
-                let ha = scope.spawn(|| probe_sse(a));
-                let sb = probe_sse(b);
-                [Some(ha.join().expect("filter probe panicked")), Some(sb)]
-            })
-        } else {
-            [ok(a).then(|| probe_sse(a)), ok(b).then(|| probe_sse(b))]
-        }
+        [ok(a).then(|| probe_sse(a)), ok(b).then(|| probe_sse(b))]
     };
 
     let base_sse = visible_sse(&recon.planes, targets, vis_w, vis_h, ssx, ssy);
@@ -493,14 +851,23 @@ pub(crate) fn filtered_sse(
 ) -> u64 {
     let ssx = hdr.color_config.subsampling_x;
     let ssy = hdr.color_config.subsampling_y;
-    let arrays = FilterMiArrays::from_state(state);
-    let mut probe = recon.planes.clone();
-    if hdr.loop_filter.level != 0 {
-        let lvl_lookup =
-            loop_filter_frame_init(&hdr.loop_filter, &hdr.segmentation, ref_deltas, mode_deltas);
-        run_filter(&mut probe, &arrays, state, hdr, &lvl_lookup);
+    if hdr.loop_filter.level == 0 {
+        return visible_sse(&recon.planes, targets, vis_w, vis_h, ssx, ssy);
     }
-    visible_sse(&probe, targets, vis_w, vis_h, ssx, ssy)
+    let arrays = FilterMiArrays::from_state(state);
+    let lvl_lookup =
+        loop_filter_frame_init(&hdr.loop_filter, &hdr.segmentation, ref_deltas, mode_deltas);
+    probe_filter_sse(
+        &recon.planes,
+        &arrays,
+        state,
+        hdr,
+        &lvl_lookup,
+        targets,
+        vis_w,
+        vis_h,
+        1,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -514,17 +881,50 @@ pub(crate) fn elect_lf_deltas(
     baseline_ref: [i8; 4],
     baseline_mode: [i8; 2],
 ) -> ([i8; 4], [i8; 2]) {
+    elect_lf_deltas_threaded(
+        recon,
+        state,
+        hdr,
+        targets,
+        vis_w,
+        vis_h,
+        baseline_ref,
+        baseline_mode,
+        1,
+    )
+}
+
+/// [`elect_lf_deltas`] with every probe's filter pass on up to
+/// `threads` workers (the election does not depend on the count).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn elect_lf_deltas_threaded(
+    recon: &ReconState,
+    state: &Vp9FrameState,
+    hdr: &Vp9FrameHeader,
+    targets: &[Plane; 3],
+    vis_w: usize,
+    vis_h: usize,
+    baseline_ref: [i8; 4],
+    baseline_mode: [i8; 2],
+    threads: usize,
+) -> ([i8; 4], [i8; 2]) {
     debug_assert!(hdr.loop_filter.level > 0, "deltas are dead at level 0");
-    let ssx = hdr.color_config.subsampling_x;
-    let ssy = hdr.color_config.subsampling_y;
     let arrays = FilterMiArrays::from_state(state);
 
     let probe_sse = |ref_deltas: [i8; 4], mode_deltas: [i8; 2]| -> u64 {
         let lvl_lookup =
             loop_filter_frame_init(&hdr.loop_filter, &hdr.segmentation, ref_deltas, mode_deltas);
-        let mut probe = recon.planes.clone();
-        run_filter(&mut probe, &arrays, state, hdr, &lvl_lookup);
-        visible_sse(&probe, targets, vis_w, vis_h, ssx, ssy)
+        probe_filter_sse(
+            &recon.planes,
+            &arrays,
+            state,
+            hdr,
+            &lvl_lookup,
+            targets,
+            vis_w,
+            vis_h,
+            threads,
+        )
     };
 
     let mut best_ref = baseline_ref;
@@ -633,6 +1033,64 @@ mod tests {
         level: u8,
     ) -> (Vec<u8>, ReconState, Vp9FrameState) {
         encode_kf_sharp(px, w, h, q, level, 0)
+    }
+
+    /// The row wavefront equals the whole-frame §8.8 raster at every
+    /// worker count — sample for sample, and as the squared error a
+    /// probe reports — on frames whose last superblock row is a full
+    /// one, a short one and a single 8-row one.
+    #[test]
+    fn row_wavefront_equals_the_frame_raster() {
+        for (w, h, q, level, sharpness) in [
+            (200u32, 136u32, 120u8, 23u8, 0u8),
+            (72, 200, 180, 41, 3),
+            (136, 64, 90, 9, 0),
+            (64, 72, 150, 63, 7),
+        ] {
+            let px = gentle_planar(w as usize, h as usize);
+            let targets = padded_targets(&px, w as usize, h as usize);
+            let (_, recon, state) = encode_kf_sharp(&px, w, h, q, level, sharpness);
+            let mut hdr = lossy_keyframe_header_420(w, h, q);
+            hdr.loop_filter.level = level;
+            hdr.loop_filter.sharpness = sharpness;
+            let (ref_deltas, mode_deltas) = resolve_lf_deltas(&hdr.loop_filter);
+            let lvl_lookup = loop_filter_frame_init(
+                &hdr.loop_filter,
+                &hdr.segmentation,
+                ref_deltas,
+                mode_deltas,
+            );
+            let arrays = FilterMiArrays::from_state(&state);
+            let mut want = recon.planes.clone();
+            run_filter_reference(&mut want, &arrays, &state, &hdr, &lvl_lookup);
+            let want_sse = visible_sse(&want, &targets, w as usize, h as usize, true, true);
+            assert!(
+                want[0].samples() != recon.planes[0].samples(),
+                "{w}x{h}: the filter changes the frame"
+            );
+            for threads in [1usize, 2, 3, 8] {
+                let mut got = recon.planes.clone();
+                run_filter_threaded(&mut got, &arrays, &state, &hdr, &lvl_lookup, threads);
+                for p in 0..3 {
+                    assert!(
+                        got[p].samples() == want[p].samples(),
+                        "{w}x{h} plane {p}, {threads} threads"
+                    );
+                }
+                let sse = probe_filter_sse(
+                    &recon.planes,
+                    &arrays,
+                    &state,
+                    &hdr,
+                    &lvl_lookup,
+                    &targets,
+                    w as usize,
+                    h as usize,
+                    threads,
+                );
+                assert_eq!(sse, want_sse, "{w}x{h}, {threads} threads");
+            }
+        }
     }
 
     /// §8.1 step 2: a zero coded level skips the whole §8.8 process —

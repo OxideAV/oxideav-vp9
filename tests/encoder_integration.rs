@@ -394,6 +394,34 @@ fn encode_wide(
     out
 }
 
+/// A frame several superblock rows tall: the keyframe plan (a
+/// wavefront over superblock rows, each superblock predicted from the
+/// reconstruction of its neighbours) and the inter frames code the
+/// same bytes at every thread count and every effort, for one tile
+/// column and for two.
+#[test]
+fn tall_frames_code_the_same_bytes_at_every_thread_count() {
+    // 4 x 4 superblocks with a partial last row and column, and a
+    // 13 x 3 layout wide enough for two tile columns.
+    for (w, h) in [(200usize, 232usize), (776, 136)] {
+        for effort in ["0", "1", "2"] {
+            let serial = encode_wide(w, h, &[("gop", "2"), ("effort", effort)], None);
+            for t in ["2", "3", "8"] {
+                let threaded = encode_wide(
+                    w,
+                    h,
+                    &[("gop", "2"), ("effort", effort), ("threads", t)],
+                    None,
+                );
+                assert!(
+                    serial == threaded,
+                    "{w}x{h} effort={effort} threads={t} changed the stream"
+                );
+            }
+        }
+    }
+}
+
 /// The coded bytes are the same at every thread count — through the
 /// `threads` option and through `set_execution_context` — for the
 /// default tile layout and for explicit ones, and every layout decodes

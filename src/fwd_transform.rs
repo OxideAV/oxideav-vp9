@@ -152,73 +152,105 @@ fn dct_cos_table(n: usize) -> &'static [f64] {
 }
 
 /// Unscaled DCT-II sums `X[k] = Σ_i x[i] cos( (2i+1)kπ / 2N )` by
-/// **symmetric folding**: with `s[i] = x[i] + x[N-1-i]` and `d[i] =
-/// x[i] - x[N-1-i]`, the even outputs are the half-length DCT-II of
-/// `s` (the fold recurses) and the odd outputs are half-length inner
-/// products of `d` with the odd rows of the cosine table — a third of
-/// the multiplications of the full `N x N` product.
-fn dct_folded(x: &[f64], out: &mut [f64]) {
-    let n = x.len();
-    if n == 1 {
-        out[0] = x[0];
-        return;
+/// **symmetric folding**, over `N` lines at once: with `s[i] = x[i] +
+/// x[N-1-i]` and `d[i] = x[i] - x[N-1-i]`, the even outputs are the
+/// half-length DCT-II of `s` (the fold repeats on it) and the odd
+/// outputs are half-length inner products of `d` with the odd rows of
+/// the cosine table — a third of the multiplications of the full
+/// `N x N` product. `x[ i * N + j ]` is sample `i` of line `j`, and on
+/// return `out[ k * N + j ]` is output `k` of line `j`. The fold runs
+/// level by level (sums in place, differences into `d`), and every
+/// inner loop walks the lines, so the compiler vectorises across them.
+/// `x` is consumed as working storage.
+fn dct_folded_lines<const N: usize, const NN: usize>(x: &mut [f64; NN], out: &mut [f64; NN]) {
+    let mut d = [0.0f64; NN];
+    let mut len = N;
+    let mut step = 1usize;
+    while len > 1 {
+        let h = len / 2;
+        for i in 0..h {
+            let (lo, hi) = x.split_at_mut((len - 1 - i) * N);
+            let a = &mut lo[i * N..i * N + N];
+            let b = &hi[..N];
+            let dd = &mut d[i * N..i * N + N];
+            for j in 0..N {
+                let (p, q) = (a[j], b[j]);
+                a[j] = p + q;
+                dd[j] = p - q;
+            }
+        }
+        // Odd outputs of this level: frequencies step * (2m + 1).
+        for m in 0..h {
+            let k = 2 * m + 1;
+            let dst = &mut out[step * k * N..step * k * N + N];
+            if len == 2 {
+                for j in 0..N {
+                    dst[j] = d[j] * std::f64::consts::FRAC_1_SQRT_2;
+                }
+            } else {
+                let row = &dct_cos_table(len)[k * len..k * len + h];
+                dst.fill(0.0);
+                for (i, &c) in row.iter().enumerate() {
+                    let dd = &d[i * N..i * N + N];
+                    for j in 0..N {
+                        dst[j] += dd[j] * c;
+                    }
+                }
+            }
+        }
+        len = h;
+        step *= 2;
     }
-    let h = n / 2;
-    let mut s = [0.0f64; 16];
-    let mut d = [0.0f64; 16];
-    for i in 0..h {
-        s[i] = x[i] + x[n - 1 - i];
-        d[i] = x[i] - x[n - 1 - i];
+    out[..N].copy_from_slice(&x[..N]);
+}
+
+/// The `N x N` body of [`forward_dct_2d_folded`].
+fn forward_dct_2d_lines<const N: usize, const NN: usize>(block: &mut [i64], n: u32) {
+    let mut a = [0.0f64; NN];
+    let mut b = [0.0f64; NN];
+    // Row pass: the transform axis is the column index, one line per
+    // row.
+    for r in 0..N {
+        for c in 0..N {
+            a[c * N + r] = block[r * N + c] as f64;
+        }
     }
-    let mut even = [0.0f64; 16];
-    dct_folded(&s[..h], &mut even[..h]);
-    let table = if n >= 4 { dct_cos_table(n) } else { &[][..] };
-    for m in 0..h {
-        out[2 * m] = even[m];
-        let k = 2 * m + 1;
-        out[k] = if n == 2 {
-            d[0] * std::f64::consts::FRAC_1_SQRT_2
-        } else {
-            let row = &table[k * n..k * n + h];
-            d[..h].iter().zip(row).map(|(&v, &c)| v * c).sum()
-        };
+    dct_folded_lines::<N, NN>(&mut a, &mut b);
+    let pass = 2.0 / N as f64;
+    for v in &mut b[..N] {
+        *v *= std::f64::consts::FRAC_1_SQRT_2;
+    }
+    // Column pass: the transform axis is the row index, one line per
+    // horizontal frequency — the transpose of the row pass's output.
+    for k in 0..N {
+        for r in 0..N {
+            a[r * N + k] = b[k * N + r] * pass;
+        }
+    }
+    dct_folded_lines::<N, NN>(&mut a, &mut b);
+    for v in &mut b[..N] {
+        *v *= std::f64::consts::FRAC_1_SQRT_2;
+    }
+    let gain = f64::from(1u32 << core::cmp::min(6, n + 2)) * pass;
+    for (o, &v) in block.iter_mut().zip(b.iter()) {
+        *o = (v * gain).round() as i64;
     }
 }
 
-/// [`forward_dct_2d`] through [`dct_folded`]: the same transform (the
-/// same scaling and the same final rounding), evaluated in a different
+/// [`forward_dct_2d`] by symmetric folding ([`dct_folded_lines`]) over all
+/// the lines of a pass at once: the same transform (the same scaling
+/// and the same final rounding), evaluated in a different
 /// floating-point order — coefficients can differ from
 /// [`forward_dct_2d`] by one unit where the exact value sits on a
 /// rounding boundary, so callers whose bytes are pinned keep the
 /// direct form.
 pub(crate) fn forward_dct_2d_folded(block: &mut [i64], n: u32) {
-    let n0 = 1usize << n;
-    debug_assert_eq!(block.len(), n0 * n0, "block must be n0*n0");
-    let mut work = [0.0f64; 32 * 32];
-    let work = &mut work[..n0 * n0];
-    let pass = 2.0 / n0 as f64;
-    let mut line = [0.0f64; 32];
-    let mut out = [0.0f64; 32];
-    for r in 0..n0 {
-        for (l, &v) in line[..n0].iter_mut().zip(&block[r * n0..(r + 1) * n0]) {
-            *l = v as f64;
-        }
-        dct_folded(&line[..n0], &mut out[..n0]);
-        out[0] *= std::f64::consts::FRAC_1_SQRT_2;
-        for (w, &v) in work[r * n0..(r + 1) * n0].iter_mut().zip(&out[..n0]) {
-            *w = v * pass;
-        }
-    }
-    let gain = f64::from(1u32 << core::cmp::min(6, n + 2)) * pass;
-    for c in 0..n0 {
-        for r in 0..n0 {
-            line[r] = work[r * n0 + c];
-        }
-        dct_folded(&line[..n0], &mut out[..n0]);
-        out[0] *= std::f64::consts::FRAC_1_SQRT_2;
-        for r in 0..n0 {
-            block[r * n0 + c] = (out[r] * gain).round() as i64;
-        }
+    debug_assert_eq!(block.len(), 1usize << (2 * n), "block must be n0*n0");
+    match n {
+        2 => forward_dct_2d_lines::<4, 16>(block, n),
+        3 => forward_dct_2d_lines::<8, 64>(block, n),
+        4 => forward_dct_2d_lines::<16, 256>(block, n),
+        _ => forward_dct_2d_lines::<32, 1024>(block, n),
     }
 }
 

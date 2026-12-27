@@ -112,6 +112,9 @@ pub(crate) struct RdoqModel {
     /// `[..][more_coefs bit]`.
     more: Box<CellCosts<2>>,
     bit_depth: u32,
+    /// Per magnitude below [`MAG_TABLE`]: its token, the token's
+    /// energy class, and the cost of its extra bits and sign.
+    mags: Vec<(u8, u8, u32)>,
     /// The per-coefficient Lagrange multiplier ([`LAMBDA`]).
     lambda: (u64, u64),
     /// Rounding offset of [`Self::quantize`] in 1/64 of a step.
@@ -140,10 +143,25 @@ impl RdoqModel {
                 }
             }
         }
+        let mags = (0..MAG_TABLE as u32)
+            .map(|m| {
+                if m == 0 {
+                    (ZERO_TOKEN as u8, ENERGY_CLASS[ZERO_TOKEN as usize], 0)
+                } else {
+                    let tok = token_for_magnitude(m);
+                    (
+                        tok as u8,
+                        ENERGY_CLASS[tok as usize],
+                        (extra_bits_cost(tok, m, bit_depth) + 256) as u32,
+                    )
+                }
+            })
+            .collect();
         Self {
             token,
             more,
             bit_depth,
+            mags,
             lambda: LAMBDA,
             rounding: 32,
         }
@@ -157,6 +175,11 @@ impl RdoqModel {
             rounding: TUNED_ROUNDING,
             ..Self::new(coef_probs, bit_depth)
         }
+    }
+
+    /// The rounding offset of [`Self::quantize`] in 1/64 of a step.
+    pub fn rounding(&self) -> u64 {
+        self.rounding as u64
     }
 
     /// Scalar quantisation of one block under this model's rounding
@@ -185,7 +208,11 @@ impl RdoqModel {
 
     /// Cost (1/256 bit) of coding magnitude `mag` (sign included for
     /// `mag > 0`) at a cell.
+    #[inline]
     fn mag_cost(&self, tx: usize, pt: usize, rf: usize, band: usize, ctx: usize, mag: u32) -> u64 {
+        if let Some(&(tok, _, extra)) = self.mags.get(mag as usize) {
+            return u64::from(self.token[tx][pt][rf][band][ctx][tok as usize]) + u64::from(extra);
+        }
         if mag == 0 {
             return u64::from(self.token[tx][pt][rf][band][ctx][ZERO_TOKEN as usize]);
         }
@@ -197,6 +224,15 @@ impl RdoqModel {
 }
 
 impl RdoqModel {
+    /// The §9.3.2 energy class of magnitude `mag`'s token.
+    #[inline]
+    fn class_of(&self, mag: u64) -> usize {
+        match self.mags.get(mag as usize) {
+            Some(&(_, class, _)) => usize::from(class),
+            None => usize::from(ENERGY_CLASS[token_for_magnitude(mag as u32) as usize]),
+        }
+    }
+
     /// Cost (1/256 bit) of coding the quantised levels `lvl` (raster
     /// order) of one block exactly as §6.4.24 walks them: a
     /// `more_coefs` flag wherever the previous token was not a zero,
@@ -227,15 +263,7 @@ impl RdoqModel {
                 eob = c + 1;
             }
         }
-        let class = |pos: usize| -> usize {
-            let m = lvl[pos].unsigned_abs() as u32;
-            let tok = if m == 0 {
-                ZERO_TOKEN
-            } else {
-                token_for_magnitude(m)
-            };
-            usize::from(ENERGY_CLASS[tok as usize])
-        };
+        let class = |pos: usize| -> usize { self.class_of(lvl[pos].unsigned_abs()) };
         let mut cost = 0u64;
         let mut check_eob = true;
         for c in 0..=eob {
@@ -265,8 +293,48 @@ impl RdoqModel {
     }
 }
 
+/// Magnitudes whose token, class and extra-bit cost the model tables.
+const MAG_TABLE: usize = 512;
+
+/// The `(node, bit)` branches from the root of [`TOKEN_TREE`] to each
+/// of its eleven tokens.
+fn token_paths() -> &'static [Vec<(u8, u8)>; 11] {
+    static PATHS: std::sync::OnceLock<[Vec<(u8, u8)>; 11]> = std::sync::OnceLock::new();
+    PATHS.get_or_init(|| {
+        std::array::from_fn(|token| {
+            let target = -(token as i32);
+            let mut n: i32 = 0;
+            let mut path = Vec::new();
+            loop {
+                let node = (n >> 1) as u8;
+                let bit = if subtree_contains(TOKEN_TREE[n as usize], target) {
+                    0u8
+                } else {
+                    1u8
+                };
+                path.push((node, bit));
+                let next = TOKEN_TREE[n as usize + usize::from(bit)];
+                if next <= 0 {
+                    return path;
+                }
+                n = next;
+            }
+        })
+    })
+}
+
 /// Tree-path cost of `token` under the 10-node probabilities.
 fn tree_cost(token: u32, probs: &[u8; 10]) -> u32 {
+    token_paths()[token as usize]
+        .iter()
+        .map(|&(node, bit)| cost_of(u32::from(bit), probs[usize::from(node)]))
+        .sum()
+}
+
+/// [`tree_cost`] by walking the tree (the reference the tabled paths
+/// are checked against).
+#[cfg(test)]
+fn tree_cost_walk(token: u32, probs: &[u8; 10]) -> u32 {
     let target = -(token as i32);
     let mut n: i32 = 0;
     let mut cost = 0u32;
@@ -478,15 +546,8 @@ pub(crate) fn rdoq_block(model: &RdoqModel, b: &RdoqBlock<'_>, lvl: &mut [i64]) 
     // The §9.3.2 context of scan index c over the current levels'
     // energy classes (DC: an assumed mid context — its above/left
     // non-zero flags live outside the block).
-    let cache_class = |lvl: &[i64], pos: usize| -> usize {
-        let m = lvl[pos].unsigned_abs() as u32;
-        let tok = if m == 0 {
-            ZERO_TOKEN
-        } else {
-            token_for_magnitude(m)
-        };
-        usize::from(ENERGY_CLASS[tok as usize])
-    };
+    let cache_class =
+        |lvl: &[i64], pos: usize| -> usize { model.class_of(lvl[pos].unsigned_abs()) };
     let ctx_at = |lvl: &[i64], c: usize| -> usize {
         if c == 0 {
             return 1;
@@ -590,6 +651,112 @@ pub(crate) fn rdoq_block(model: &RdoqModel, b: &RdoqBlock<'_>, lvl: &mut [i64]) 
 mod tests {
     use super::*;
     use crate::coef_probs::DEFAULT_COEF_PROBS;
+
+    /// [`RdoqModel::block_rate`] is the rate the writer spends: over
+    /// many random blocks of every transform size, the summed model
+    /// rate matches the bytes [`crate::token_writer::write_tokens`]
+    /// produces for the same blocks to within a percent.
+    #[test]
+    fn block_rate_matches_the_bytes_the_token_writer_produces() {
+        use crate::bool_encoder::BoolEncoder;
+        use crate::tokens::{NonzeroContext, TokenBlockCtx};
+        let model = RdoqModel::new(&DEFAULT_COEF_PROBS, 8);
+        let mut seed = 99u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        for tx_sz in 0..4u32 {
+            let n0 = 4usize << tx_sz;
+            let scan = get_scan(0, tx_sz, DCT_DCT);
+            let mut enc = BoolEncoder::new();
+            let mut rate = 0u64;
+            let mut counts = crate::prob_adapt::FrameCounts::new_boxed();
+            let mut cache = vec![0u8; 1024];
+            for _ in 0..400 {
+                // Sparse low-frequency levels, as quantised residuals are.
+                let mut lvl = vec![0i64; n0 * n0];
+                let live = 1 + (next() as usize % 12);
+                for _ in 0..live {
+                    let c = next() as usize % (n0 * 2).min(n0 * n0);
+                    let mag = 1 + i64::from(next() % 9 / 4) * i64::from(next() % 5);
+                    lvl[scan[c] as usize] = if next() & 1 == 0 { mag } else { -mag };
+                }
+                // No above / left non-zero neighbour: DC context 0.
+                let nz = NonzeroContext::new(8, 8);
+                let block = TokenBlockCtx {
+                    plane: 0,
+                    is_inter: true,
+                    tx_type: DCT_DCT,
+                    bit_depth: 8,
+                    x4: 0,
+                    y4: 0,
+                    max_x: 64,
+                    max_y: 64,
+                };
+                crate::token_writer::write_tokens(
+                    &mut enc,
+                    &block,
+                    tx_sz,
+                    scan,
+                    &DEFAULT_COEF_PROBS,
+                    &nz,
+                    &lvl,
+                    &mut cache,
+                    &mut counts,
+                )
+                .expect("write");
+                rate += model.block_rate(&lvl, 0, tx_sz, DCT_DCT, true, 0);
+            }
+            let bits = enc.finish().len() as f64 * 8.0;
+            let model_bits = rate as f64 / 256.0;
+            assert!(
+                (bits - model_bits).abs() < 0.01 * bits + 16.0,
+                "tx {tx_sz}: coded {bits} bits, model {model_bits:.0}"
+            );
+        }
+    }
+
+    /// The tabled token paths cost what a walk of the tree costs.
+    #[test]
+    fn tabled_token_paths_match_the_tree_walk() {
+        for cell in [[1u8, 2, 3], [128, 128, 128], [200, 40, 250], [17, 230, 99]] {
+            let probs = build_token_probs(&cell);
+            for tok in 0..=10u32 {
+                assert_eq!(
+                    tree_cost(tok, &probs),
+                    tree_cost_walk(tok, &probs),
+                    "token {tok}"
+                );
+            }
+        }
+    }
+
+    /// The tabled magnitude costs equal the direct computation, on
+    /// both sides of the table's end.
+    #[test]
+    fn tabled_magnitude_costs_match_the_direct_form() {
+        for bit_depth in [8u32, 10, 12] {
+            let model = RdoqModel::new(&DEFAULT_COEF_PROBS, bit_depth);
+            for mag in [
+                1u32, 2, 3, 4, 5, 6, 7, 10, 11, 18, 19, 34, 35, 66, 67, 511, 512, 513, 4000,
+            ] {
+                let tok = token_for_magnitude(mag);
+                let direct = u64::from(model.token[1][0][1][2][1][tok as usize])
+                    + extra_bits_cost(tok, mag, bit_depth)
+                    + 256;
+                assert_eq!(
+                    model.mag_cost(1, 0, 1, 2, 1, mag),
+                    direct,
+                    "bd {bit_depth} mag {mag}"
+                );
+                assert_eq!(
+                    model.class_of(u64::from(mag)),
+                    usize::from(ENERGY_CLASS[tok as usize])
+                );
+            }
+        }
+    }
 
     /// The measured gains are positive at every position and the DC
     /// gain of every size matches the closed-form energy of a flat

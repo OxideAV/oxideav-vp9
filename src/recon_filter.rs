@@ -369,7 +369,8 @@ pub(crate) fn elect_filter_params_at(
 /// 48 and halves the step around the best one (16, 8, 4, 2, 1 — or
 /// only down to `last_step`) — at most eleven §8.8 passes. Level 0 (no filter, §8.1 step 2) is the
 /// baseline every candidate must strictly beat. Sharpness is the
-/// header's.
+/// header's. With a `start` level (the one elected for the previous
+/// frame) the search begins there with a step of four — seven passes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn elect_filter_level_bracket(
     recon: &ReconState,
@@ -382,6 +383,7 @@ pub(crate) fn elect_filter_level_bracket(
     mode_deltas: [i8; 2],
     threads: usize,
     last_step: i32,
+    start: Option<u8>,
 ) -> u8 {
     let ssx = hdr.color_config.subsampling_x;
     let ssy = hdr.color_config.subsampling_y;
@@ -418,9 +420,14 @@ pub(crate) fn elect_filter_level_bracket(
     };
 
     let base_sse = visible_sse(&recon.planes, targets, vis_w, vis_h, ssx, ssy);
-    let mut centre = 32i32;
+    // A frame that follows another at the same quantizer wants nearly
+    // the same level: from the previous frame's the search needs only
+    // the last three steps.
+    let (mut centre, mut step) = match start {
+        Some(level) if level > 0 => (i32::from(level).clamp(1, max), 4i32.max(last_step)),
+        _ => (32i32, 16i32),
+    };
     let mut centre_sse = probe_sse(centre);
-    let mut step = 16i32;
     while step >= last_step {
         let cands = [centre - step, centre + step];
         let sses = probe_pair(cands[0], cands[1]);

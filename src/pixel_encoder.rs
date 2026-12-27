@@ -3259,6 +3259,7 @@ fn refine_leaf_mv_subpel(
     mi_rows: u32,
     bit_depth: u32,
     scratch: &mut Plane,
+    cross: bool,
 ) -> ([i32; 2], u64) {
     let sad_of = |mv: [i32; 2]| -> u64 {
         leaf_mv_sad(
@@ -3283,6 +3284,42 @@ fn refine_leaf_mv_subpel(
         s
     };
     let mut best = (start_mv, sad_of(start_mv));
+    if cross {
+        // Coarse-to-fine, one probe pattern per granularity: the four
+        // axis neighbours, then the diagonal between the better
+        // horizontal and the better vertical one when both improve —
+        // the error surface around a vector is close to separable, so
+        // the diagonal the two axes point at is the only one worth a
+        // prediction.
+        for &step in &[4i32, 2, 1] {
+            if step == 1 && !use_hp {
+                break;
+            }
+            let centre = best;
+            let mut axis = [None::<(i32, u64)>; 2];
+            for (a, slot) in axis.iter_mut().enumerate() {
+                for d in [-step, step] {
+                    let mut cand = centre.0;
+                    cand[a] += d;
+                    let sad = sad_of(cand);
+                    if sad < centre.1 && slot.is_none_or(|s| sad < s.1) {
+                        *slot = Some((d, sad));
+                    }
+                    if sad < best.1 {
+                        best = (cand, sad);
+                    }
+                }
+            }
+            if let (Some((dy, _)), Some((dx, _))) = (axis[0], axis[1]) {
+                let cand = [centre.0[0] + dy, centre.0[1] + dx];
+                let sad = sad_of(cand);
+                if sad < best.1 {
+                    best = (cand, sad);
+                }
+            }
+        }
+        return best;
+    }
     // Coarse-to-fine: half-pel, quarter-pel, then eighth-pel under hp.
     for &step in &[4i32, 2, 1] {
         if step == 1 && !use_hp {
@@ -3511,6 +3548,7 @@ pub(crate) fn encode_pframe_lossless_motion_prev(
                             mi_rows,
                             bit_depth,
                             &mut scratch.borrow_mut(),
+                            false,
                         );
                         if refined != [0, 0] && refined_sad + NEWMV_SAD_MARGIN < zero_sad {
                             choice = (mode_for(refined), refined);
@@ -4520,12 +4558,37 @@ fn select_inter_leaf_tx_rd(
                         let mut block = vec![0i64; n0u * n0u];
                         let pw = targets[plane].width();
                         let (ts, ps) = (targets[plane].samples(), work[plane].samples());
+                        let (mut sad, mut sse) = (0u64, 0u64);
                         for (i, out) in block.chunks_exact_mut(n0u).enumerate() {
                             let at = (sy as usize + i) * pw + sx as usize;
+                            let (mut row_sad, mut row_sse) = (0u32, 0u32);
                             for ((o, &t), &p) in
                                 out.iter_mut().zip(&ts[at..at + n0u]).zip(&ps[at..at + n0u])
                             {
-                                *o = i64::from(t) - i64::from(p);
+                                let d = i32::from(t) - i32::from(p);
+                                *o = i64::from(d);
+                                row_sad += d.unsigned_abs();
+                                row_sse += (d * d) as u32;
+                            }
+                            sad += u64::from(row_sad);
+                            sse += u64::from(row_sse);
+                        }
+                        // No transform coefficient exceeds the residual's
+                        // absolute sum times the transform's gain (four at
+                        // 4x4, one above); a residual whose bound stays
+                        // inside the quantiser's zero bin codes nothing,
+                        // and its cost is its own energy.
+                        if let (Some(_), Some(model)) = (rd, rdoq) {
+                            let gain: u64 = if tx_sz == 0 { 4 } else { 1 };
+                            let q = dc_q.min(ac_q) as u64;
+                            if gain * sad * 64 < (64 - model.rounding()) * q {
+                                block.fill(0);
+                                let rate = model.block_rate(&block, plane, tx_sz, DCT_DCT, true, 1);
+                                cost += sse * 256 + crate::rdoq::mode_lambda(ac_q) * rate / 256;
+                                uncoded += sse * 256;
+                                blocks.push((plane, sx, sy, tx_sz, block));
+                                sx += n0;
+                                continue;
                             }
                         }
                         // §6.4.25: inter blocks are DCT_DCT at every size.
@@ -4566,8 +4629,7 @@ fn select_inter_leaf_tx_rd(
                                 tx_sz,
                                 dc_q,
                                 ac_q,
-                                rdoq.filter(|_| std::env::var_os("VP9_NORATE").is_none())
-                                    .map(|m| (m, true, DCT_DCT)),
+                                rdoq.map(|m| (m, true, DCT_DCT)),
                             );
                             cost += b.coded + b.rate;
                             uncoded += b.zeroed;
@@ -5209,6 +5271,10 @@ pub(crate) struct EncTuning {
     /// The partition search also tries a node the motion-based plan
     /// split into four whole quadrants as one block.
     pub rd_merge: bool,
+    /// Sub-pel refinement probes the four axis neighbours and one
+    /// diagonal per granularity instead of descending over all eight
+    /// neighbours until none improves.
+    pub subpel_cross: bool,
     /// Intra modes of a keyframe block given the full rate-distortion
     /// evaluation, of the ten ranked by prediction error.
     pub intra_modes: usize,
@@ -5297,6 +5363,7 @@ impl EncTuning {
         rd_depth: None,
         rd_modes: 1,
         rd_merge: false,
+        subpel_cross: false,
         intra_modes: 1,
     };
 
@@ -5324,6 +5391,7 @@ impl EncTuning {
             rd_depth: Some(3),
             rd_modes: 1,
             rd_merge: false,
+            subpel_cross: true,
             intra_modes: 2,
         };
         match effort {
@@ -5894,6 +5962,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                                     mi_rows,
                                     bit_depth,
                                     &mut scratch.borrow_mut(),
+                                    tuning.subpel_cross,
                                 )
                             } else {
                                 (mv, int_sad)
@@ -5970,6 +6039,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                                 mi_rows,
                                 bit_depth,
                                 &mut scratch.borrow_mut(),
+                                false,
                             );
                             if refined != [0, 0] {
                                 (zero_sad, Some((refined, refined_sad)))
@@ -8182,6 +8252,7 @@ fn finish_frame_with_filter_bracket(
     deltas: bool,
     coarse: bool,
     threads: usize,
+    last_level: &mut Option<u8>,
     re_encode: impl FnOnce(
         &Vp9FrameHeader,
     )
@@ -8202,7 +8273,9 @@ fn finish_frame_with_filter_bracket(
         persist.mode_deltas,
         threads,
         if coarse { 4 } else { 1 },
+        *last_level,
     );
+    *last_level = Some(level);
     if level == 0 {
         return Ok((bytes0, recon0));
     }
@@ -8240,11 +8313,54 @@ fn finish_frame_with_filter_bracket(
     }
     hdr2.loop_filter.delta_update = any_update;
 
-    let (bytes, mut recon, state) = re_encode(&hdr2)?;
+    // The §6.2.8 fields live in the uncompressed header alone: the
+    // compressed header and the tile data of the first encode stand,
+    // so only the header is written again. (Should the first encode's
+    // header not be recognised the frame is encoded again instead.)
+    let (bytes, mut recon, state) = match swap_uncompressed_header(hdr, &hdr2, &bytes0) {
+        Some(bytes) => (bytes, recon0, state0),
+        None => re_encode(&hdr2)?,
+    };
     filter_reconstruction_with_deltas(&mut recon, &state, &hdr2, ref_deltas, mode_deltas);
     persist.ref_deltas = ref_deltas;
     persist.mode_deltas = mode_deltas;
     Ok((bytes, recon))
+}
+
+/// A coded frame's bytes under `new_hdr` in place of the `old_hdr` it
+/// was assembled with, when the two differ only in uncompressed-header
+/// fields nothing after that header depends on (the §6.2.8 loop-filter
+/// parameters): the bytes after the uncompressed header are kept.
+/// `None` when `bytes` does not start with `old_hdr`'s serialisation.
+fn swap_uncompressed_header(
+    old_hdr: &Vp9FrameHeader,
+    new_hdr: &Vp9FrameHeader,
+    bytes: &[u8],
+) -> Option<Vec<u8>> {
+    // The header length does not depend on the value of its
+    // `header_size_in_bytes` field, and the field is the header's last
+    // syntax element: find the value under which the serialisation
+    // reproduces the frame's first bytes.
+    let mut probe = *old_hdr;
+    probe.header_size_in_bytes = 1;
+    let len = crate::header_writer::write_uncompressed_header(&probe)
+        .ok()?
+        .len();
+    if bytes.len() < len {
+        return None;
+    }
+    let parsed = crate::header::parse_uncompressed_header(bytes).ok()?;
+    let mut old = *old_hdr;
+    old.header_size_in_bytes = parsed.header_size_in_bytes;
+    let old_bytes = crate::header_writer::write_uncompressed_header(&old).ok()?;
+    if old_bytes.len() != len || bytes[..len] != old_bytes[..] {
+        return None;
+    }
+    let mut new = *new_hdr;
+    new.header_size_in_bytes = parsed.header_size_in_bytes;
+    let mut out = crate::header_writer::write_uncompressed_header(&new).ok()?;
+    out.extend_from_slice(&bytes[len..]);
+    Some(out)
 }
 
 /// [`finish_frame_with_filter_deltas`] under a byte budget (the
@@ -8567,6 +8683,9 @@ pub(crate) struct LossyGopEncoder {
     pub(crate) last_motion_activity: u32,
     /// Search effort (the batch entries keep [`EncTuning::EXHAUSTIVE`]).
     tuning: EncTuning,
+    /// The loop-filter level elected for the previous inter frame (the
+    /// next frame's search starts there); `None` before the first one.
+    last_lf_level: Option<u8>,
 }
 
 impl LossyGopEncoder {
@@ -8596,6 +8715,7 @@ impl LossyGopEncoder {
             last_counts: None,
             last_motion_activity: 0,
             tuning: EncTuning::EXHAUSTIVE,
+            last_lf_level: None,
         })
     }
 
@@ -8742,6 +8862,7 @@ impl LossyGopEncoder {
             } else {
                 None
             };
+            self.last_lf_level = None;
             let (kf_bytes, kf_recon) = if self.tuning.lf == LfSearch::Exhaustive {
                 finish_frame_with_filter(
                     &kf_hdr, kf0, kf_recon0, kf_state0, targets, w, h, encode_kf,
@@ -8761,6 +8882,7 @@ impl LossyGopEncoder {
                     false,
                     self.tuning.lf == LfSearch::CoarseLevel,
                     self.tuning.threads,
+                    &mut self.last_lf_level,
                     encode_kf,
                 )?
             };
@@ -8780,6 +8902,9 @@ impl LossyGopEncoder {
             // starts at the defaults; the keyframe itself codes no
             // update.
             self.lf_persist = LfDeltaState::default();
+            // The keyframe codes at its own quantizer: the first inter
+            // frame searches its level from scratch.
+            self.last_lf_level = None;
 
             // Long-term GOLDEN reference: the keyframe's reconstruction
             // stays parked in §8.10 slot 1 (the keyframe refreshes
@@ -8903,6 +9028,7 @@ impl LossyGopEncoder {
                 tuning.lf == LfSearch::LevelAndDeltas,
                 tuning.lf == LfSearch::CoarseLevel,
                 tuning.threads,
+                &mut self.last_lf_level,
                 re_encode,
             )?
         } else if chained {
@@ -17127,6 +17253,89 @@ mod entropy_mirror_tests {
         );
     }
 
+    /// Re-serialising only the uncompressed header of a coded frame
+    /// under other §6.2.8 loop-filter fields gives the bytes a full
+    /// assembly under that header gives; a frame that does not start
+    /// with the stated header is refused.
+    #[test]
+    fn swapped_uncompressed_header_equals_a_full_assembly() {
+        let (w, h) = (72u32, 40u32);
+        let fmt = LossyFormat::YUV420_8;
+        let src: Vec<u8> = (0..(w * h * 3 / 2) as usize)
+            .map(|i| (i * 37 % 251) as u8)
+            .collect();
+        let targets = padded_targets_from_u8(&src, w, h, fmt);
+        let plan = plan_keyframe_tree_rd(
+            &targets,
+            (h + 7) >> 3,
+            (w + 7) >> 3,
+            true,
+            true,
+            8,
+            90,
+            1,
+            0,
+            2,
+        );
+        let hdr = lossy_keyframe_header_fmt(w, h, 90, fmt);
+        let (bytes0, _) = encode_keyframe_lossy_tree(&hdr, &targets, &plan).expect("encode");
+        let mut hdr2 = hdr;
+        hdr2.loop_filter.level = 23;
+        hdr2.loop_filter.sharpness = 3;
+        let (bytes1, _) = encode_keyframe_lossy_tree(&hdr2, &targets, &plan).expect("encode");
+        assert_ne!(bytes0, bytes1);
+        assert_eq!(
+            swap_uncompressed_header(&hdr, &hdr2, &bytes0).as_deref(),
+            Some(&bytes1[..])
+        );
+        assert_eq!(swap_uncompressed_header(&hdr2, &hdr, &bytes0), None);
+    }
+
+    /// The closed-loop keyframe plan is the same at every worker count
+    /// (superblock rows run as a wavefront), on a frame with partial
+    /// superblocks on both edges.
+    #[test]
+    fn keyframe_rd_plan_does_not_depend_on_the_worker_count() {
+        let (w, h) = (200u32, 168u32);
+        let fmt = LossyFormat::YUV420_8;
+        let mut seed = 7u32;
+        let src: Vec<u8> = (0..(w * h * 3 / 2) as usize)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (((i as u32 % w) * 2 + (i as u32 / w) * 3) % 200 + (seed >> 28)) as u8
+            })
+            .collect();
+        let targets = padded_targets_from_u8(&src, w, h, fmt);
+        let plan = |threads: usize| {
+            let p = plan_keyframe_tree_rd(
+                &targets,
+                (h + 7) >> 3,
+                (w + 7) >> 3,
+                true,
+                true,
+                8,
+                80,
+                threads,
+                0,
+                2,
+            );
+            let mut parts: Vec<_> = p.partitions.into_iter().collect();
+            parts.sort_unstable();
+            let mut leaves: Vec<_> = p
+                .leaves
+                .into_iter()
+                .map(|(k, l)| (k, l.mi_size, l.tx_size, l.y_mode, l.uv_mode))
+                .collect();
+            leaves.sort_unstable();
+            (parts, leaves)
+        };
+        let serial = plan(1);
+        assert!(serial.1.len() > 12, "the plan splits this frame");
+        for threads in [2usize, 3, 7] {
+            assert!(serial == plan(threads), "threads = {threads}");
+        }
+    }
+
     /// The pattern search and the rate-aware decisions must pay for
     /// themselves: on a textured pan with sensor-like noise the default
     /// ladder codes the GOP in less than half the bytes of the
@@ -17154,8 +17363,8 @@ mod entropy_mirror_tests {
             px
         };
         let fmt = LossyFormat::YUV420_8;
-        let run = |tuning: EncTuning| -> (usize, f64) {
-            let mut enc = LossyGopEncoder::new(w as u32, h as u32, 120, fmt, ChainModel::Adaptive)
+        let run = |tuning: EncTuning, q: u8| -> (usize, f64) {
+            let mut enc = LossyGopEncoder::new(w as u32, h as u32, q, fmt, ChainModel::Adaptive)
                 .expect("enc")
                 .with_tuning(tuning);
             let mut dec = Vp9SequenceDecoder::new();
@@ -17177,15 +17386,20 @@ mod entropy_mirror_tests {
             let mse = sse / (8 * w * h) as f64;
             (bytes, 10.0 * (255.0 * 255.0 / mse).log10())
         };
-        let (ref_bytes, ref_psnr) = run(EncTuning::EXHAUSTIVE);
-        let (bytes, psnr) = run(EncTuning::for_effort(1));
+        // Equal quality: the default path at the coarsest quantizer
+        // whose PSNR reaches the reference search's (the two quantise
+        // differently, so the same `q` is not the same quality).
+        let (ref_bytes, ref_psnr) = run(EncTuning::EXHAUSTIVE, 120);
+        let (q, bytes, psnr) = (0..12u8)
+            .map(|step| 120 - 4 * step)
+            .find_map(|q| {
+                let (bytes, psnr) = run(EncTuning::for_effort(1), q);
+                (psnr >= ref_psnr).then_some((q, bytes, psnr))
+            })
+            .expect("a finer quantizer reaches the reference quality");
         assert!(
             2 * bytes < ref_bytes,
-            "default {bytes} B / {psnr:.2} dB vs reference {ref_bytes} B / {ref_psnr:.2} dB"
-        );
-        assert!(
-            psnr > ref_psnr - 1.0,
-            "default {bytes} B / {psnr:.2} dB vs reference {ref_bytes} B / {ref_psnr:.2} dB"
+            "default at q {q}: {bytes} B / {psnr:.2} dB vs reference {ref_bytes} B / {ref_psnr:.2} dB"
         );
     }
 

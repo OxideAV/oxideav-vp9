@@ -4,6 +4,25 @@ All notable changes to `oxideav-vp9` are recorded here.
 
 ## [Unreleased]
 
+## [0.0.17](https://github.com/OxideAV/oxideav-vp9/compare/v0.0.16...v0.0.17) - 2026-12-27
+
+### Other
+
+- ENGINEERING and CHANGELOG for the speed round and the quantizer trade
+- the quantizer trade per level — level 0 from q 70, level 2 keeps its own
+- levels 0-3 take level 4's keyframe scale, vector price and block multiplier from q 90 on
+- sparse block distortion and end-of-block scans in the coefficient election
+- parallel motion plan; cheaper block sums, quantiser and search at unchanged decisions
+- loop-filter election as a row wavefront beside the assembly; superblock-granular planning wavefront
+- effort 4 — finer keyframe, cheaper vectors, smaller block multiplier, blocks without residual tried split
+- bit-accounting feature: per-syntax-category bits and decisions of a decoded stream
+- wavefront row threading of inter frames; rectangular partitions in the search (off)
+- four effort levels, none slower or larger than its 0.0.16 level
+- header swap without the parser; ENGINEERING and CHANGELOG for the rate-distortion round
+- intra blocks inside inter frames; framework-encoder benchmark
+- faster search kernels at unchanged decisions; tests for the rate-distortion planner
+- closed-loop rate-distortion planning of keyframes and inter partitions
+
 ### Changed
 
 - Framework encoder, speed (#28): every effort level takes less CPU

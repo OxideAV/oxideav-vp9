@@ -488,14 +488,27 @@ pub(crate) fn block_rd(
     // The two sums of squares in 64 bits while every term is known to
     // fit (magnitudes below 2^26 and at most 1024 terms keep the sums
     // below 2^62); anything larger takes the 128-bit form.
-    let (mut coded64, mut zeroed64, mut seen) = (0u64, 0u64, 0u64);
+    // The energy of the coefficients, then the correction for the
+    // levels that are not zero (a zero level's error is the
+    // coefficient itself).
+    let (mut zeroed64, mut seen) = (0u64, 0u64);
+    for &o in orig {
+        let c = o.wrapping_abs().wrapping_mul(dd);
+        seen |= c.unsigned_abs() | o.unsigned_abs();
+        zeroed64 = zeroed64.wrapping_add((c.wrapping_mul(c)) as u64);
+    }
+    let mut coded64 = zeroed64;
     for (pos, (&o, &l)) in orig.iter().zip(lvl).enumerate() {
+        if l == 0 {
+            continue;
+        }
         let q = i64::from(if pos == 0 { dc_q } else { ac_q });
         let c = o.wrapping_abs().wrapping_mul(dd);
         let e = c.wrapping_sub(l.wrapping_abs().wrapping_mul(q));
-        seen |= c.unsigned_abs() | e.unsigned_abs() | o.unsigned_abs() | l.unsigned_abs();
-        coded64 = coded64.wrapping_add((e.wrapping_mul(e)) as u64);
-        zeroed64 = zeroed64.wrapping_add((c.wrapping_mul(c)) as u64);
+        seen |= e.unsigned_abs() | l.unsigned_abs();
+        coded64 = coded64
+            .wrapping_add((e.wrapping_mul(e)) as u64)
+            .wrapping_sub((c.wrapping_mul(c)) as u64);
     }
     let (coded, zeroed) = if seen < (1 << 26) && n <= 1024 {
         (u128::from(coded64), u128::from(zeroed64))
@@ -601,14 +614,21 @@ pub(crate) fn rdoq_block(model: &RdoqModel, b: &RdoqBlock<'_>, lvl: &mut [i64]) 
         (e as i128) * (e as i128)
     };
 
+    // One past the last non-zero level in scan order: the scan is
+    // walked only until every non-zero level has been met.
+    let mut live = lvl.iter().filter(|&&v| v != 0).count();
+    if live == 0 {
+        return false;
+    }
     let mut eob = 0usize;
     for (c, &p) in scan.iter().enumerate() {
         if lvl[p as usize] != 0 {
             eob = c + 1;
+            live -= 1;
+            if live == 0 {
+                break;
+            }
         }
-    }
-    if eob == 0 {
-        return false;
     }
     let mut changed = false;
 

@@ -568,7 +568,7 @@ pub struct Vp9EncoderOptions {
     /// period. Empty (the default): one tick is one frame —
     /// `den/num` of `CodecParameters::frame_rate`.
     pub time_base: String,
-    /// Search effort of the lossy encoder, `0..=3` (default `1`);
+    /// Search effort of the lossy encoder, `0..=4` (default `1`);
     /// higher is slower and smaller. Every level runs the
     /// predictor-centred motion search over ±64 pixels, a motion-based
     /// partition plan, rate-distortion transform-size / skip decisions
@@ -585,7 +585,11 @@ pub struct Vp9EncoderOptions {
     /// * `2` — block decisions priced at the exact token cost, every
     ///   transform size, merged blocks tried, more intra modes costed;
     /// * `3` — the three best motion candidates of every block coded
-    ///   and compared, and the six loop-filter deltas.
+    ///   and compared, and the six loop-filter deltas;
+    /// * `4` — level 3 with a finer keyframe (0.55 of `q` instead of
+    ///   0.75), cheaper motion-vector bits, a smaller multiplier in
+    ///   the block decisions, and blocks that code no residual also
+    ///   tried split.
     pub effort: u32,
     /// Code with the exhaustive reference search of the batch entry
     /// points instead of the `effort` ladder: every vector of a ±8
@@ -638,7 +642,7 @@ impl Vp9EncoderOptions {
         self
     }
 
-    /// Set `effort` (`0..=3`).
+    /// Set `effort` (`0..=4`).
     #[must_use]
     pub fn with_effort(mut self, v: u32) -> Self {
         self.effort = v;
@@ -713,7 +717,7 @@ impl CodecOptionsStruct for Vp9EncoderOptions {
             name: "effort",
             kind: OptionKind::U32,
             default: OptionValue::U32(1),
-            help: "search effort 0..=3: higher is slower and smaller",
+            help: "search effort 0..=4: higher is slower and smaller",
         },
         OptionField {
             name: "reference_search",
@@ -860,8 +864,8 @@ impl Vp9Encoder {
         // VP9 decoder supports.
         let fmt = params.pixel_format.unwrap_or(PixelFormat::Yuv420P);
         let opts: Vp9EncoderOptions = parse_options(&own_options(&params.options))?;
-        if opts.effort > 3 {
-            return Err(CoreError::invalid("vp9 encoder: effort must be in 0..=3"));
+        if opts.effort > 4 {
+            return Err(CoreError::invalid("vp9 encoder: effort must be in 0..=4"));
         }
 
         // Packet timing: input pts count frames unless the caller names

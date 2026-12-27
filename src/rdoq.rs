@@ -122,6 +122,8 @@ pub(crate) struct RdoqModel {
     /// Block decisions price tokens with [`Self::block_rate`] (else
     /// with the bit estimate of [`block_rd`]).
     exact: bool,
+    /// The multiplier of the block-level decisions ([`MODE_LAMBDA`]).
+    mode_lambda: (u64, u64),
 }
 
 impl RdoqModel {
@@ -168,6 +170,7 @@ impl RdoqModel {
             lambda: LAMBDA,
             rounding: 32,
             exact: false,
+            mode_lambda: MODE_LAMBDA,
         }
     }
 
@@ -179,6 +182,17 @@ impl RdoqModel {
             rounding: TUNED_ROUNDING,
             ..Self::new(coef_probs, bit_depth)
         }
+    }
+
+    /// Set the multiplier of the block-level decisions.
+    pub fn with_mode_lambda(mut self, mode_lambda: (u64, u64)) -> Self {
+        self.mode_lambda = mode_lambda;
+        self
+    }
+
+    /// The multiplier of the block-level decisions.
+    pub fn mode_lambda(&self) -> (u64, u64) {
+        self.mode_lambda
     }
 
     /// Set whether block decisions price tokens exactly.
@@ -425,17 +439,19 @@ pub(crate) struct BlockRd {
     pub rate: u64,
 }
 
-/// [`MODE_LAMBDA`] times one bit at the luma AC quantizer `ac_q`, in
+/// The multiplier `ml` ([`MODE_LAMBDA`] by default) times one bit at
+/// the luma AC quantizer `ac_q`, in
 /// the unit of [`BlockRd`] (`1/256` pixel-SSE): what a bit of mode or
 /// partition syntax costs next to the token rate of [`block_rd`].
-pub(crate) fn mode_lambda(ac_q: i32) -> u64 {
+pub(crate) fn mode_lambda_at(ml: (u64, u64), ac_q: i32) -> u64 {
     let g_ref = gains()[1].iter().sum::<u64>() / 64;
     let acq = ac_q as u64;
-    MODE_LAMBDA.0 * acq * acq * g_ref / MODE_LAMBDA.1
+    ml.0 * acq * acq * g_ref / ml.1
 }
 
 /// Measure [`BlockRd`] for the block whose forward-transform output is
 /// `orig` and whose quantised levels are `lvl` (both raster order).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn block_rd(
     orig: &[i64],
     lvl: &[i64],
@@ -444,6 +460,7 @@ pub(crate) fn block_rd(
     dc_q: i32,
     ac_q: i32,
     model: Option<(&RdoqModel, bool, u8)>,
+    ml: (u64, u64),
 ) -> BlockRd {
     let tx = tx_sz as usize;
     let n = orig.len();
@@ -474,7 +491,7 @@ pub(crate) fn block_rd(
         }
     }
     let acq = ac_q as u64;
-    let lambda = MODE_LAMBDA.0 * acq * acq * g_ref / MODE_LAMBDA.1;
+    let lambda = ml.0 * acq * acq * g_ref / ml.1;
     let rate = match model {
         Some((m, is_inter, tx_type)) => {
             m.block_rate(lvl, plane, tx_sz, tx_type, is_inter, 1) * lambda / 256

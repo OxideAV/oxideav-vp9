@@ -311,6 +311,7 @@ fn effort_levels_decode_and_are_deterministic() {
         vec![("effort", "1")],
         vec![("effort", "2")],
         vec![("effort", "3")],
+        vec![("effort", "4")],
         vec![("reference_search", "true")],
         vec![],
     ] {
@@ -340,11 +341,11 @@ fn effort_levels_decode_and_are_deterministic() {
         }
         sizes.push(pa.iter().map(|p| p.data.len()).sum::<usize>());
     }
-    assert_eq!(sizes[1], sizes[5], "effort 1 is the default");
+    assert_eq!(sizes[1], sizes[6], "effort 1 is the default");
 
     let mut p = params();
-    p.options.insert("effort", "4");
-    assert!(oxideav_vp9::make_encoder(&p).is_err(), "effort 4");
+    p.options.insert("effort", "5");
+    assert!(oxideav_vp9::make_encoder(&p).is_err(), "effort 5");
 }
 
 /// A frame wide enough for several tile columns, with motion and
@@ -405,7 +406,7 @@ fn tall_frames_code_the_same_bytes_at_every_thread_count() {
     // 4 x 4 superblocks with a partial last row and column, and a
     // 13 x 3 layout wide enough for two tile columns.
     for (w, h) in [(200usize, 232usize), (776, 136)] {
-        for effort in ["0", "1", "2", "3"] {
+        for effort in ["0", "1", "2", "3", "4"] {
             let serial = encode_wide(w, h, &[("gop", "2"), ("effort", effort)], None);
             for t in ["2", "3", "8"] {
                 let threaded = encode_wide(
@@ -522,7 +523,7 @@ fn random_streams_roundtrip_at_every_effort() {
             PixelFormat::Yuv440P,
             PixelFormat::Yuv444P,
         ][(next() % 4) as usize];
-        let effort = next() % 4;
+        let effort = next() % 5;
         let gop = next() % 4;
         let q = 1 + next() % 255;
         let n_frames = 2 + (next() % 3) as usize;

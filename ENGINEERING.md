@@ -603,7 +603,7 @@ typed [`Vp9EncoderOptions`] builders):
 | `q` | `110` | `base_q_idx` of the inter frames, `1..=255` (smaller = better); keyframes code at 3/4 of it |
 | `lossless` | `false` | lossless stream (8-bit 4:2:0 input) |
 | `gop` | `0` | keyframe every `gop` frames; `0` = only the first frame. `Vp9Encoder::force_keyframe( )` requests one for the next frame |
-| `effort` | `1` | `0..=3`, see the ladder below |
+| `effort` | `1` | `0..=4`, see the ladder below |
 | `threads` | `1` | worker threads; the bytes are identical at every count. `Encoder::set_execution_context` sets the same budget |
 | `tile_columns` | `-1` | `tile_cols_log2`; `-1` = by width (1 column below 768 px, 2 at 1280, 4 at 1920, 8 at 3840) |
 | `time_base` | empty | `"num/den"` seconds per `pts` tick when `pts` are not frame counts |
@@ -647,10 +647,12 @@ bracketing search that starts from the previous frame's level.
 | `1` | **rate-distortion partition search** (every block of the motion-based plan is also tried split, down to 8x8 and the below-8x8 shape, unless it codes no residual; each candidate is planned, coded and reconstructed, and costed as squared error plus `lambda` times token and mode bits), **intra blocks inside inter frames** (a block that needs a residual is also tried predicted from its decoded neighbours, two transform sizes), below-8x8 splits, per-block interpolation-kernel election, transform sizes tried downward while they improve (on the bit estimate), two intra modes costed per keyframe block, exact loop-filter level |
 | `2` | transform sizes chosen on the exact token rate, every transform size, four-quadrant blocks of the plan also tried merged, four intra modes costed |
 | `3` | the three best motion candidates of a block (reference × mode) given the full evaluation instead of the best by prediction error, the six loop-filter deltas |
+| `4` | level 3 at a different trade (see "Where the bits go" below): the keyframe at 0.55 of `q` instead of 0.75, a motion-vector bit priced at 1/40 of the luma AC quantizer in the motion search instead of 1/26, the block decisions at a multiplier of 1/8 instead of 3/16, and a block that codes no residual also tried split when its cost exceeds 60 bits' worth. The same `q` gives about 1 dB more and more bytes than at the levels below |
 
 No level is slower per frame than the same level of 0.0.16 on the
-clips below (level 3 is new; it is what took longer than the old
-level 2).
+clips below (level 3 is what took longer than the old level 2; level 4
+is new in the round after it and leaves levels 0–3 byte for byte as
+they were).
 
 **Threads.** Keyframes and inter frames are both planned as a
 wavefront over superblock rows: a superblock reads the reconstruction
@@ -766,7 +768,7 @@ below it.
 The decoder is not touched by any of this (1280x720 black-box stream,
 60 frames, serial: 226–230 frames per second before and after).
 `cargo bench --bench encode` times the framework encoder at each
-effort (`framework/effort{0,1,2,3}_320x192_8f`) next to the batch
+effort (`framework/effort{0,1,2,3,4}_320x192_8f`) next to the batch
 entries.
 
 What bought what, mean BD-rate over the four 448x256 clips against the
@@ -813,18 +815,153 @@ Reference scaling inside one stream could not be produced with the
 black-box tool on this machine; it stays covered by the staged
 `scaled-reference` and `resized-encoded-gop` fixtures.
 
-**What the encoder still lacks** against the black-box encoder's
-remaining 11–30 % at equal PSNR (22 % on average at the default
-effort): per-frame quantizer
-modulation that pays on every kind of content (the periodic boosted
-frame tried here does not), hidden alt-ref frames on this streaming
-path (the batch [`encode_vp9_lossy_sequence_with`] entries have them),
-mode and reference syntax priced from the probability bank rather
-than from fixed bit estimates, below-8x8 intra blocks, and a motion
-search that scores by transformed error. Speed: the motion-based
-plan, the bitstream assembly and the loop-filter election are serial,
-and the single-thread time at 720p and above is 1.4–1.9 times the
-black-box encoder's.
+**Where the bits go** (the round after the ladder; `effort=4` came
+out of it). `examples/stream_stats` (cargo feature `bit-accounting`)
+decodes any stream with this crate's decoder, charges every boolean of
+the tile data its ideal cost to a syntax category, and counts the
+decoded decisions; run on this encoder's streams and on the black-box
+encoder's, it gives the same table for both. 448x256 `mandelbrot`, 24
+frames, this encoder's default at q = 100 (78 464 bytes, 42.55 dB)
+against the black-box encoder at `-crf 30` (80 268 bytes, 44.14 dB),
+share of the bytes:
+
+| | partition | skip | tx size | intra modes | references | inter modes | filters | vectors | coefficients |
+|---|---|---|---|---|---|---|---|---|---|
+| this encoder, effort 1 | 0.9 % | 0.9 % | 0.3 % | 0.5 % | 0.9 % | 2.0 % | 1.3 % | 3.4 % | 89.4 % |
+| black-box | 1.8 % | 1.0 % | 0.3 % | 0.8 % | 1.3 % | 3.2 % | 0.8 % | 5.5 % | 84.5 % |
+
+Decisions of the inter frames (share of the picture area unless
+stated):
+
+| | skipped | 64x64 / 32x32 / 16x16 / 8x8 / below | rectangular | LAST / GOLDEN / ALTREF / compound | NEAREST / NEAR / ZERO / NEW (blocks) |
+|---|---|---|---|---|---|
+| this encoder, effort 1 | 83.6 % | 38.7 / 35.0 / 16.5 / 9.6 / 0.2 | 0 | 82.5 / 7.8 / 0 / 9.7 | 1974 / 1005 / 2022 / 1812 |
+| black-box | 85.8 % | 49.4 / 23.9 / 11.5 / 9.6 / 3.9 | 1.7 % | 72.5 / 24.9 / 2.6 / 0 | 3535 / 543 / 119 / 2218 |
+
+What the comparison shows, in the order of what it is worth:
+
+1. **No structure this encoder lacks is in play.** In these runs the
+   black-box encoder codes no hidden frames, no compound prediction
+   and no segmentation; both code switchable interpolation filters,
+   both adapt probabilities backward and forward. Its frames follow a
+   fixed quantizer pattern (`-crf 30`: keyframe at `base_q_idx` 31,
+   then 120 / 109 / 120 / 98 / 120 / 109 / 120 / 69 repeating, the
+   long-term reference refreshed at every tenth frame) that does not
+   depend on the content.
+2. **At one and the same quantizer the black-box encoder's inter
+   frames stay closer to the source for about the same bytes.** Both
+   encoders forced to `base_q_idx` 112 on every frame (`-qmin 28 -qmax
+   28` there, keyframe scale 1 here): `mandelbrot` inter frames
+   42.2 dB in 64 287 bytes against 40.3 dB in 59 175; the rotation
+   38.6 dB in 16 805 bytes against 36.0 dB in 5 038, falling from
+   frame to frame (38.3 at the keyframe, 35.8 at frame 23) where the
+   black-box encoder's hold level. It spends 40 % of the rotation's
+   inter bytes on vectors, modes and partitions — a finer prediction
+   than this encoder builds (2 384 blocks with a new vector against
+   786, a third of the area in 64x64 blocks against two thirds) — and
+   it codes residual on 9.6 % of the area in transforms of every size
+   (32x32 2.7 %, 16x16 2.4 %, 8x8 3.3 %, 4x4 1.2 %) where this encoder
+   at the quantizer of equal quality codes 6 % of the area, half of it
+   in 4x4.
+3. **The motion-based plan compares whole-sample vectors**, so it
+   keeps a block whole whose quadrants move apart by less than a
+   sample (a rotation, a zoom); a block that then codes no residual
+   was never tried split. Trying it is worth −5.3 % (mean of the four
+   448x256 clips, −11.5 % on the rotation) and is the costliest of the
+   steps below.
+4. **Keyframes are not the difference**: single frames of the three
+   clip kinds code within +4.3 % / +14.8 % / +2.1 % of the black-box
+   encoder (effort 1; +2.8 % / +11.8 % / −0.4 % at effort 3); the
+   middle one is `testsrc2`, whose sharp graphics want the below-8x8
+   intra blocks this encoder does not code (in the inter frames of
+   that clip the black-box encoder codes 6.8 % of the area as intra
+   blocks, this encoder 1.6 %).
+
+Each step alone, on top of effort 1, BD-rate against effort 1 on the
+four 448x256 clips (`mandelbrot` / `testsrc2` / pan / rotation) and CPU
+time as a multiple of effort 1's:
+
+| step | BD-rate | time |
+|---|---|---|
+| keyframe at 0.55 of `q` (0.75 now) | −0.4 / +1.8 / −4.0 / +16.0 % | 1.00–1.05 |
+| keyframe at 0.40 of `q` | +0.6 / +3.5 / −7.7 / +43.2 % | 1.0 |
+| a vector bit at 1/40 of the AC quantizer (1/26 now) | −2.9 / −3.4 / +1.4 / −3.8 % | 1.0 |
+| block-decision multiplier 1/8 (3/16 now) | −6.9 / −2.7 / +1.5 / −1.7 % | 1.0–1.2 |
+| blocks without residual also tried split | −6.2 / −5.6 / +2.2 / −11.5 % | 1.4–2.7 |
+| the four together (keyframe 0.55, 1/40, 1/8, split above 60 bits) | −12.2 / −8.9 / −4.2 / −13.1 % | 1.09–2.30 |
+| the black-box encoder's quantizer pattern alone | +10.3 / +11.8 / +0.3 / +2.1 % | 1.0 |
+| that pattern, keyframe at 0.40, long-term reference every 8th frame | +7.2 / +13.0 / −11.1 / +22.4 % | 1.0 |
+
+Every step that gains on some clips loses on another when taken
+alone (a finer keyframe is wasted where the inter frames do not keep
+its quality; cheaper vectors and a smaller multiplier are wasted where
+the frames are copies of the keyframe); together they gain on all
+four, because the inter frames then keep what the keyframe paid for —
+and together they cost up to 2.3 times the CPU time of effort 1,
+most of it on the two noisy clips, where nearly every block is worth
+trying split. Gates on the split trial (the block's cost, how close
+the motion plan's own whole-against-split comparison was, one level
+only) remove the gain in proportion to the time. No level 0–3 has
+that time to spare under the rule that a level never gets slower or
+larger, so the four went into a new top level and levels 0–3 are byte
+for byte and (0.98–1.03 of the CPU time, interleaved runs, five clips,
+four quantizers) second for second what they were.
+
+`effort=4` (level 3's search with the four) against level 3, and the
+black-box encoder against each level (negative = smaller), CPU time
+of level 4 as a multiple of level 3's over q = 60 / 100 / 140 / 180:
+
+| clip | effort 4 vs effort 3 | time | black-box vs effort 1 | vs effort 3 | vs effort 4 |
+|---|---|---|---|---|---|
+| mandelbrot | −5.3 % | 1.00–1.21 | −21.5 % | −11.6 % | −6.3 % |
+| testsrc2 | −6.4 % | 0.96–1.09 | −29.2 % | −23.5 % | −14.2 % |
+| pan | −5.5 % | 1.32–2.09 | −11.3 % | −12.1 % | −8.5 % |
+| rotation | −6.3 % | 1.46–1.77 | −29.9 % | −18.1 % | −4.4 % |
+| mandelbrot 720p | −5.7 % | 1.02–1.25 | −18.9 % | −10.7 % | −4.1 % |
+| mean | −5.8 % | | −22.2 % | −15.2 % | −7.5 % |
+
+Level 4 takes 27–97 ms per frame at 448x256 and 206–365 at 720p, the
+black-box encoder 10–57 and 53–70: two to five times its time for
+7.5 % more bytes. Bytes at one quality (`mandelbrot` 41.0 dB /
+`testsrc2` 42.0 / pan 40.0 / rotation 37.5 / 720p 44.0): 55 175 /
+44 972 / 11 986 / 14 699 / 82 036.
+
+Level 4 streams against the black-box decoder: 192 streams (eight
+pixel formats, seven sizes from 16x16 to 776x136, nine frames with two
+scene cuts, q 40 / 80 / 120 / 200, `gop` 0 / 2 / 3, 1–4 threads) decode
+to exactly this crate's own decode, 192 / 192, and so do the 20
+streams of the table above (five clips, four quantizers). The
+thread-scaling table above is unchanged (levels 0–3 run the same
+code: 88 / 56 / 44 / 40 ms at 1280x720 and 184 / 115 / 87 / 76 at
+1920x1080 on 1 / 2 / 4 / 8 threads, re-measured).
+
+**What remains** of the gap, by what the accounting and the steps
+above attribute it to:
+
+* The default level is where it was: the black-box encoder 22.2 %
+  smaller. 13 points of that are the four steps of level 4 at the
+  default's search (−12.2 / −8.9 / −4.2 / −13.1 % above), which need
+  1.1–2.3 times the default's CPU time. Decision-neutral savings do
+  not reach that: the default's profile on the rotation is the
+  transform-size election 36 % (forward transforms 10 %, quantisation
+  and coefficient election 15 %, residuals and buffers 12 %), motion-compensated
+  prediction for the sub-sample search and the kernel election 25 %,
+  the whole-sample search 11 %, the loop-filter election 10 %, and
+  nothing in it is done twice. What would pay is a cheaper way to the
+  same splits — a motion plan that compares sub-sample vectors of the
+  quadrants (a half-sample grid per reference, built once per frame)
+  instead of coding every candidate.
+* At the top level 7.5 % remain: below-8x8 intra blocks (the
+  `testsrc2` keyframe alone is +12 %, its stream −14.2 %), below-8x8
+  inter blocks chosen by rate-distortion (3.9 % of the black-box
+  encoder's inter area on `mandelbrot`, 0.2 % here), mode and
+  reference syntax priced from the probability bank, and a per-frame
+  quantizer pattern — which loses here today (table above) and gains
+  only once the frames between the finer ones keep their quality.
+* Speed: the motion-based plan, the bitstream assembly and the
+  loop-filter election are still serial; 1280x720 on four threads is
+  44 ms per frame against the black-box encoder's 24 (1.8 times; the
+  target is 1.3), and one thread at 720p is 1.4 times its time.
 
 **Rectangular partitions** are implemented in the partition search
 (the leaf planner, the transform-size election and the error measures
@@ -1342,6 +1479,11 @@ against the largest per-level `Max luma picture size` — 35 651 584
 samples — before any frame-sized allocation).
 
 ## Benchmarks
+
+`cargo run --release --features bit-accounting --example stream_stats
+-- file.ivf [frames]` prints where a stream's bytes go (per syntax
+category, per frame class) and what its encoder decided; the feature
+is off by default and compiles to nothing without it.
 
 `cargo bench --bench encode` (Criterion) times the default structured
 GOP entry and the plain adaptive chain on a 96x64 six-frame moving

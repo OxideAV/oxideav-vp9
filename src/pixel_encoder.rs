@@ -1335,6 +1335,7 @@ pub(crate) fn plan_keyframe_tree_rd(
     threads: usize,
     tile_cols_log2: u8,
     top_modes: usize,
+    mode_lambda: (u64, u64),
 ) -> crate::frame_writer::KeyframeTreePlan {
     use crate::frame_writer::KeyframeTreePlan;
     use crate::residual::BLOCK_64X64;
@@ -1367,7 +1368,7 @@ pub(crate) fn plan_keyframe_tree_rd(
         bit_depth,
         tile_cols_log2: u32::from(tile_cols_log2),
         quant: [q(0), q(1), q(2)],
-        bit: crate::rdoq::mode_lambda(q(0).1),
+        bit: crate::rdoq::mode_lambda_at(mode_lambda, q(0).1),
         model: &model,
         sink: None,
         top_modes: top_modes.max(1),
@@ -1573,7 +1574,7 @@ struct IntraRdPlanner<'t> {
     tile_cols_log2: u32,
     /// `(dc_q, ac_q)` per plane.
     quant: [(i32, i32); 3],
-    /// The cost of one syntax bit ([`crate::rdoq::mode_lambda`]).
+    /// The cost of one syntax bit ([`crate::rdoq::mode_lambda_at`]).
     bit: u64,
     /// Token rates under the bank the frame codes against.
     model: &'t crate::rdoq::RdoqModel,
@@ -4691,7 +4692,9 @@ fn select_inter_leaf_tx_rd(
                                 } else {
                                     256
                                 };
-                                cost += sse * 256 + crate::rdoq::mode_lambda(ac_q) * rate / 256;
+                                cost += sse * 256
+                                    + crate::rdoq::mode_lambda_at(model.mode_lambda(), ac_q) * rate
+                                        / 256;
                                 uncoded += sse * 256;
                                 blocks.push((plane, sx, sy, tx_sz, block));
                                 sx += n0;
@@ -4737,6 +4740,7 @@ fn select_inter_leaf_tx_rd(
                                 dc_q,
                                 ac_q,
                                 rdoq.filter(|m| m.exact()).map(|m| (m, true, DCT_DCT)),
+                                rdoq.map_or(crate::rdoq::MODE_LAMBDA, |m| m.mode_lambda()),
                             );
                             cost += b.coded + b.rate;
                             uncoded += b.zeroed;
@@ -5404,6 +5408,18 @@ pub(crate) struct EncTuning {
     /// Block decisions price tokens at their exact cost under the
     /// frame's bank.
     pub exact_rate: bool,
+    /// The price of a motion-vector bit in the pattern search, in
+    /// sum-of-absolute-difference units: the luma AC quantizer divided
+    /// by this.
+    pub sad_lambda_div: u32,
+    /// The multiplier of the block-level decisions
+    /// ([`crate::rdoq::MODE_LAMBDA`] unless a level says otherwise).
+    pub mode_lambda: (u64, u64),
+    /// The partition search also splits a block that codes no residual
+    /// when its cost exceeds this many bits' worth: smaller blocks
+    /// with their own vectors may predict it better (`None`: a block
+    /// without residual is never split).
+    pub split_skipped: Option<u64>,
 }
 
 /// The §6.2.13 `tile_cols_log2` bounds for a frame `width` pixels
@@ -5495,6 +5511,9 @@ impl EncTuning {
         intra_modes: 1,
         tuned_quant: false,
         exact_rate: false,
+        sad_lambda_div: 26,
+        mode_lambda: crate::rdoq::MODE_LAMBDA,
+        split_skipped: None,
     };
 
     /// The keyframe `base_q_idx` for inter frames coded at `q`.
@@ -5504,8 +5523,8 @@ impl EncTuning {
     }
 
     /// The tuning of an `effort` level (see
-    /// [`crate::Vp9EncoderOptions::effort`]); levels above the ladder
-    /// are the exhaustive search.
+    /// [`crate::Vp9EncoderOptions::effort`]); a level above the ladder
+    /// is its top level.
     pub fn for_effort(effort: u32) -> Self {
         let base = Self {
             pattern_search: true,
@@ -5527,6 +5546,9 @@ impl EncTuning {
             intra_modes: 2,
             tuned_quant: true,
             exact_rate: true,
+            sad_lambda_div: 26,
+            mode_lambda: crate::rdoq::MODE_LAMBDA,
+            split_skipped: None,
         };
         match effort {
             0 => Self {
@@ -5554,12 +5576,32 @@ impl EncTuning {
                 intra_modes: 4,
                 ..base
             },
+            3 => Self {
+                lf: LfSearch::LevelAndDeltas,
+                tx_search: TxSearch::All,
+                rd_modes: 3,
+                rd_merge: true,
+                intra_modes: 4,
+                ..base
+            },
+            // Level 4 is level 3 at a different trade: a finer
+            // keyframe, cheaper vector bits in the motion plan, a
+            // smaller multiplier in the block decisions, and blocks
+            // without residual also tried split. Together they keep
+            // more of every frame's quality in the frames predicted
+            // from it; each of them alone loses on some content, and
+            // together they cost time no lower level has to spare
+            // (measured: ENGINEERING.md).
             _ => Self {
                 lf: LfSearch::LevelAndDeltas,
                 tx_search: TxSearch::All,
                 rd_modes: 3,
                 rd_merge: true,
                 intra_modes: 4,
+                key_q_scale: (11, 20),
+                sad_lambda_div: 40,
+                mode_lambda: (1, 8),
+                split_skipped: Some(60),
                 ..base
             },
         }
@@ -5786,7 +5828,10 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
     let use_prev = prev_src.is_some();
     // Round-458 coefficient election: the rate model of the bank this
     // frame codes under (None keeps the plain scalar quantiser).
-    let rdoq_model = opts.entropy.and_then(|e| e.rdoq_model(bit_depth));
+    let rdoq_model = opts
+        .entropy
+        .and_then(|e| e.rdoq_model(bit_depth))
+        .map(|m| m.with_mode_lambda(opts.tuning.mode_lambda));
 
     // A frame already encoded once: rewrite its stored decisions under
     // this header (only §6.2.8 fields may differ — nothing a decision
@@ -5858,8 +5903,9 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
     // (about a third of the luma AC step in sample units).
     let tuning = opts.tuning;
     let pattern = tuning.pattern_search && search_range > 0;
-    let pattern_lambda =
-        (get_ac_quant(0, &seg, &quant, 0, hdr.color_config.bit_depth) as u32 / 26).max(1);
+    let pattern_lambda = (get_ac_quant(0, &seg, &quant, 0, hdr.color_config.bit_depth) as u32
+        / tuning.sad_lambda_div.max(1))
+    .max(1);
     let mk_grid = |planes: &[(&[i32], usize); 3]| {
         crate::motion_search::RefGrid::new(
             planes[0].0,
@@ -5965,7 +6011,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                 bit_depth,
                 tile_cols_log2,
                 quant: [q(0), q(1), q(2)],
-                bit: crate::rdoq::mode_lambda(q(0).1),
+                bit: crate::rdoq::mode_lambda_at(tuning.mode_lambda, q(0).1),
                 model,
                 sink: None,
                 top_modes: tuning.intra_modes.max(1),
@@ -5973,8 +6019,10 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                 held: Default::default(),
             })
         });
-        let rd_bit =
-            crate::rdoq::mode_lambda(get_ac_quant(0, &seg, &quant, 0, hdr.color_config.bit_depth));
+        let rd_bit = crate::rdoq::mode_lambda_at(
+            tuning.mode_lambda,
+            get_ac_quant(0, &seg, &quant, 0, hdr.color_config.bit_depth),
+        );
 
         let mut planner: Box<InterTreePlanner<'_>> =
             Box::new(|r: u32, c: u32, subsize: u8, state| -> InterTreeLeaf {
@@ -7072,13 +7120,11 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                 ssx,
                 ssy,
                 switchable: hdr.interpolation_filter == crate::mode_info::SWITCHABLE,
-                bit: crate::rdoq::mode_lambda(get_ac_quant(
-                    0,
-                    &seg,
-                    &quant,
-                    0,
-                    hdr.color_config.bit_depth,
-                )),
+                bit: crate::rdoq::mode_lambda_at(
+                    tuning.mode_lambda,
+                    get_ac_quant(0, &seg, &quant, 0, hdr.color_config.bit_depth),
+                ),
+                split_skipped: tuning.split_skipped,
                 depth: rd_depth.unwrap_or(0),
                 merge: tuning.rd_merge,
                 rect: tuning.rd_rect,
@@ -7638,6 +7684,8 @@ struct RdTree<'a, 'p> {
     /// Rectangular halves: 0 never, 1 where quadrant pairs agree, 2
     /// wherever the search split a block into four.
     rect: u8,
+    /// [`EncTuning::split_skipped`].
+    split_skipped: Option<u64>,
     saved: [[Vec<u16>; 3]; 5],
 }
 
@@ -7792,6 +7840,15 @@ impl RdTree<'_, '_> {
             sub.partitions.push(((r, c, bsize), PARTITION_NONE));
             sub.cost += self.bit * Self::PARTITION_BITS / 2;
             let skip = sub.leaves[0].1.skip;
+            // A block without residual still gains from a split when
+            // its quadrants move differently by less than the
+            // motion-based plan resolves (it compares whole-sample
+            // vectors); below the threshold nothing a split could
+            // save repays its syntax.
+            let skip = skip
+                && self
+                    .split_skipped
+                    .is_none_or(|bits| sub.cost <= bits * self.bit);
             let try_below = merge || (budget.is_some_and(|b| b > 0) && !skip);
             let has_sub = bsize == B8 && self.sub_hints.contains_key(&(r, c));
             if !(try_below && (bsize > B8 || has_sub)) {
@@ -9408,6 +9465,7 @@ impl LossyGopEncoder {
                     self.tuning.threads,
                     tile_cols_log2,
                     self.tuning.intra_modes,
+                    self.tuning.mode_lambda,
                 )
             } else {
                 plan_keyframe_tree(
@@ -17740,7 +17798,7 @@ mod entropy_mirror_tests {
             LossyFormat::new(10, true, true).unwrap(),
             LossyFormat::new(12, true, false).unwrap(),
         ];
-        for effort in 0..=2u32 {
+        for effort in [0u32, 1, 2, 4] {
             for (w, h) in [(128u32, 64u32), (72, 56), (37, 59), (16, 8)] {
                 for fmt in formats {
                     let tuning = EncTuning::for_effort(effort);
@@ -18032,6 +18090,7 @@ mod entropy_mirror_tests {
             1,
             0,
             2,
+            crate::rdoq::MODE_LAMBDA,
         );
         let hdr = lossy_keyframe_header_fmt(w, h, 90, fmt);
         let (bytes0, _) = encode_keyframe_lossy_tree(&hdr, &targets, &plan).expect("encode");
@@ -18129,6 +18188,7 @@ mod entropy_mirror_tests {
                 threads,
                 0,
                 2,
+                crate::rdoq::MODE_LAMBDA,
             );
             let mut parts: Vec<_> = p.partitions.into_iter().collect();
             parts.sort_unstable();
@@ -18211,6 +18271,83 @@ mod entropy_mirror_tests {
         assert!(
             2 * bytes < ref_bytes,
             "default at q {q}: {bytes} B / {psnr:.2} dB vs reference {ref_bytes} B / {ref_psnr:.2} dB"
+        );
+    }
+
+    /// A slow rotation moves the quadrants of a block apart by less
+    /// than a sample, which the whole-sample motion plan cannot see:
+    /// it keeps large blocks, and where those code no residual the
+    /// partition search has nothing to split unless
+    /// [`EncTuning::split_skipped`] says so. With it the same
+    /// quantizer gives a closer picture, for fewer bytes than a finer
+    /// quantizer charges for that quality without it.
+    #[test]
+    fn splitting_blocks_without_residual_pays_on_a_slow_rotation() {
+        let (w, h) = (128usize, 128usize);
+        let frame = |k: usize| -> Vec<u8> {
+            let mut px = Vec::with_capacity(w * h * 3 / 2);
+            let a = 0.012 * k as f64;
+            let (sn, cs) = a.sin_cos();
+            for y in 0..h {
+                for x in 0..w {
+                    let (dx, dy) = (x as f64 - 64.0, y as f64 - 64.0);
+                    let (u, v) = (cs * dx - sn * dy, sn * dx + cs * dy);
+                    let t = 128.0
+                        + 45.0 * (u / 5.0).sin() * (v / 7.0).cos()
+                        + 30.0 * ((u + 2.0 * v) / 11.0).sin();
+                    px.push(t.clamp(0.0, 255.0) as u8);
+                }
+            }
+            px.resize(w * h * 3 / 2, 128);
+            px
+        };
+        let fmt = LossyFormat::YUV420_8;
+        let run = |tuning: EncTuning, q: u8| -> (usize, f64) {
+            let mut enc = LossyGopEncoder::new(w as u32, h as u32, q, fmt, ChainModel::Adaptive)
+                .expect("enc")
+                .with_tuning(tuning);
+            let mut dec = Vp9SequenceDecoder::new();
+            let (mut bytes, mut sse) = (0usize, 0f64);
+            for k in 0..8 {
+                let src = frame(k);
+                let pkt = enc
+                    .push(&padded_targets_from_u8(&src, w as u32, h as u32, fmt))
+                    .expect("push");
+                bytes += pkt.len();
+                let out = dec.push_frame(&pkt).expect("decode").expect("shown");
+                sse += out
+                    .y
+                    .iter()
+                    .zip(&src)
+                    .map(|(&d, &s)| (f64::from(d) - f64::from(s)).powi(2))
+                    .sum::<f64>();
+            }
+            let mse = sse / (8 * w * h) as f64;
+            (bytes, 10.0 * (255.0 * 255.0 / mse).log10())
+        };
+        let whole = EncTuning::for_effort(1);
+        let split = EncTuning {
+            split_skipped: Some(60),
+            ..whole
+        };
+        let (_, whole_psnr) = run(whole, 100);
+        let (split_bytes, split_psnr) = run(split, 100);
+        assert!(
+            split_psnr > whole_psnr,
+            "same quantizer: {split_psnr:.2} dB split, {whole_psnr:.2} dB whole"
+        );
+        // Equal quality: without the splits, the coarsest quantizer
+        // that reaches the split stream's PSNR needs more bytes.
+        let (q, bytes, psnr) = (1..=10u8)
+            .map(|step| 100 - 2 * step)
+            .find_map(|q| {
+                let (bytes, psnr) = run(whole, q);
+                (psnr >= split_psnr).then_some((q, bytes, psnr))
+            })
+            .expect("a finer quantizer reaches the split stream's quality");
+        assert!(
+            bytes > split_bytes,
+            "whole at q {q}: {bytes} B / {psnr:.2} dB vs split {split_bytes} B / {split_psnr:.2} dB"
         );
     }
 

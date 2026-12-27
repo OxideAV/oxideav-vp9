@@ -45,12 +45,29 @@ All notable changes to `oxideav-vp9` are recorded here.
 
 ### Added
 
+- Encoder `effort=4` (`Vp9EncoderOptions::with_effort(4)`): level 3's
+  search with a finer keyframe (0.55 of `q`), cheaper motion-vector
+  bits, a smaller multiplier in the block decisions and blocks without
+  residual also tried split — **5.8 % smaller than effort 3** at equal
+  PSNR on five clips (5.3–6.4 % on each), at 0.96–2.09 of its CPU
+  time; the black-box reference encoder is 7.5 % smaller than this
+  level (15.2 % than effort 3, 22.2 % than the default). `effort` now
+  accepts `0..=4`. Levels 0–3 keep their bytes (80 of 80 streams
+  identical) and their time (0.98–1.03, interleaved runs) (#28).
+- Cargo feature `bit-accounting` (off by default) and
+  `examples/stream_stats`: per frame class, the bytes of every syntax
+  category (partition, skip, transform size, modes, references,
+  vectors, coefficients, ...) and the decoded decisions (block and
+  transform sizes, skipped area, reference use, modes, filters,
+  per-frame quantizer) of any VP9 stream. ENGINEERING.md has this
+  encoder's table next to the black-box encoder's, and what each
+  difference is worth.
 - Encoder `effort=3` (`Vp9EncoderOptions::with_effort(3)`): the three
   best motion candidates of every block coded and compared, and the
   six loop-filter deltas — 21.1 % smaller than the old effort 2 at
-  equal PSNR, at up to twice its time. `effort` now accepts `0..=3`.
+  equal PSNR, at up to twice its time.
 - `cargo bench --bench encode`: the framework encoder at each effort
-  level (`framework/effort{0,1,2,3}_320x192_8f`).
+  level (`framework/effort{0,1,2,3,4}_320x192_8f`).
 
 ## [0.0.16](https://github.com/OxideAV/oxideav-vp9/compare/v0.0.15...v0.0.16) - 2026-12-13
 

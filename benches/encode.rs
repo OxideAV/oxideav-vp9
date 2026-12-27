@@ -103,7 +103,7 @@ fn bench_framework(c: &mut Criterion) {
     let mut g = c.benchmark_group("framework");
     g.sample_size(10);
     g.throughput(Throughput::Elements(n as u64));
-    for effort in ["0", "1", "2", "3"] {
+    for effort in ["0", "1", "2", "3", "4"] {
         let mut params = CodecParameters::video(CodecId::new("vp9"));
         params.width = Some(w as u32);
         params.height = Some(h as u32);

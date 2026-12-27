@@ -4756,6 +4756,11 @@ fn select_inter_leaf_tx_rd(
     let mut best: Option<(u64, u32, Vec<LeafTokenBlock>, bool, bool)> = None;
     // Larger candidates first so a cost tie keeps the larger transform
     // (fewer coded blocks, fewer per-block overheads).
+    // A chroma plane's blocks at the transform size last tried: two
+    // luma sizes that imply the same chroma size (the two smallest of
+    // a subsampled block) share them.
+    type PlaneTrial = (u32, u64, u64, bool, Vec<LeafTokenBlock>);
+    let mut plane_memo: [Option<PlaneTrial>; 3] = [None, None, None];
     for cand in (0..=max_tx).rev() {
         let mut cost = 0u64;
         let mut uncoded = 0u64;
@@ -4770,6 +4775,18 @@ fn select_inter_leaf_tx_rd(
             } else {
                 crate::residual::get_uv_tx_size(cand, mi_size, ssx, ssy)
             };
+            if let Some((sz, pc, pu, pz, pb)) = plane_memo[plane].as_ref().filter(|m| m.0 == tx_sz)
+            {
+                debug_assert_eq!(*sz, tx_sz);
+                cost += pc;
+                uncoded += pu;
+                all_zero &= pz;
+                blocks.extend(pb.iter().cloned());
+                continue;
+            }
+            let (cost_in, uncoded_in, blocks_in) = (cost, uncoded, blocks.len());
+            let all_zero_in = all_zero;
+            all_zero = true;
             let sub_x = plane > 0 && ssx;
             let sub_y = plane > 0 && ssy;
             let base_x = (c * 8) >> u32::from(sub_x);
@@ -4881,6 +4898,16 @@ fn select_inter_leaf_tx_rd(
                 }
                 sy += n0;
             }
+            if plane > 0 {
+                plane_memo[plane] = Some((
+                    tx_sz,
+                    cost - cost_in,
+                    uncoded - uncoded_in,
+                    all_zero,
+                    blocks[blocks_in..].to_vec(),
+                ));
+            }
+            all_zero &= all_zero_in;
         }
         let better = match &best {
             None => true,
@@ -5608,6 +5635,22 @@ pub(crate) struct EncTuning {
     /// with their own vectors may predict it better (`None`: a block
     /// without residual is never split).
     pub split_skipped: Option<u64>,
+    /// The three trade parameters ([`Self::key_q_scale`],
+    /// [`Self::sad_lambda_div`], [`Self::mode_lambda`]) move toward a
+    /// second set as the quantizer gets coarser ([`Self::at_q`]).
+    pub q_trade: Option<QTrade>,
+}
+
+/// [`EncTuning::q_trade`]: the values the three trade parameters take
+/// at `to_q` and above; at `from_q` and below they keep the level's
+/// own, and in between they move linearly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QTrade {
+    pub from_q: u8,
+    pub to_q: u8,
+    pub key_q_scale: (u32, u32),
+    pub sad_lambda_div: u32,
+    pub mode_lambda: (u64, u64),
 }
 
 /// The §6.2.13 `tile_cols_log2` bounds for a frame `width` pixels
@@ -5702,7 +5745,34 @@ impl EncTuning {
         sad_lambda_div: 26,
         mode_lambda: crate::rdoq::MODE_LAMBDA,
         split_skipped: None,
+        q_trade: None,
     };
+
+    /// This tuning for a stream whose inter frames code at `q`:
+    /// [`Self::q_trade`] resolved into the three parameters.
+    pub fn at_q(mut self, q: u8) -> Self {
+        let Some(t) = self.q_trade.take() else {
+            return self;
+        };
+        let width = u64::from(t.to_q.saturating_sub(t.from_q).max(1));
+        let k = u64::from(q.saturating_sub(t.from_q)).min(width);
+        // ( a (width - k) + b k ) / width for two fractions a, b.
+        let blend = |a: (u64, u64), b: (u64, u64)| -> (u64, u64) {
+            (a.0 * b.1 * (width - k) + b.0 * a.1 * k, a.1 * b.1 * width)
+        };
+        let key = blend(
+            (u64::from(self.key_q_scale.0), u64::from(self.key_q_scale.1)),
+            (u64::from(t.key_q_scale.0), u64::from(t.key_q_scale.1)),
+        );
+        self.key_q_scale = (key.0 as u32, key.1 as u32);
+        self.mode_lambda = blend(self.mode_lambda, t.mode_lambda);
+        let div = blend(
+            (u64::from(self.sad_lambda_div), 1),
+            (u64::from(t.sad_lambda_div), 1),
+        );
+        self.sad_lambda_div = (div.0 / div.1) as u32;
+        self
+    }
 
     /// The keyframe `base_q_idx` for inter frames coded at `q`.
     pub fn key_q(&self, q: u8) -> u8 {
@@ -5737,6 +5807,19 @@ impl EncTuning {
             sad_lambda_div: 26,
             mode_lambda: crate::rdoq::MODE_LAMBDA,
             split_skipped: None,
+            // Three of level 4's four decisions, phased in over the
+            // quantizers where they cost no time: at fine quantizers
+            // on noisy content they more than double the bytes a `q`
+            // produces (and the time with them), so up to 50 a level
+            // keeps its own values and from 90 on it has these
+            // (measured: ENGINEERING.md).
+            q_trade: Some(QTrade {
+                from_q: 50,
+                to_q: 90,
+                key_q_scale: (3, 5),
+                sad_lambda_div: 40,
+                mode_lambda: (1, 8),
+            }),
         };
         match effort {
             0 => Self {
@@ -5790,6 +5873,7 @@ impl EncTuning {
                 sad_lambda_div: 40,
                 mode_lambda: (1, 8),
                 split_skipped: Some(60),
+                q_trade: None,
                 ..base
             },
         }
@@ -9768,7 +9852,7 @@ impl LossyGopEncoder {
 
     /// Set the search effort.
     pub fn with_tuning(mut self, tuning: EncTuning) -> Self {
-        self.tuning = tuning;
+        self.tuning = tuning.at_q(self.base_q_idx);
         self
     }
 
@@ -18578,6 +18662,46 @@ mod entropy_mirror_tests {
             swap_uncompressed_header(&phdr, &phdr2, &p0).as_deref(),
             Some(&p1[..])
         );
+    }
+
+    /// Levels 0–3 keep their own trade parameters up to `q = 50`, have
+    /// level 4's keyframe scale, vector price and block multiplier
+    /// from `q = 90` on (the keyframe at 0.6), and move from one to the
+    /// other in between; level 4 does not depend on `q`.
+    #[test]
+    fn the_quantizer_trade_phases_in_between_50_and_90() {
+        let value = |f: (u64, u64)| f.0 as f64 / f.1 as f64;
+        for effort in 0..4u32 {
+            let own = EncTuning::for_effort(effort);
+            for q in [1u8, 30, 50] {
+                let t = own.at_q(q);
+                assert_eq!(t.q_trade, None);
+                assert_eq!(t.key_q(q), (u32::from(q) * 3 / 4).max(1) as u8);
+                assert_eq!(t.sad_lambda_div, own.sad_lambda_div);
+                let (a, b) = (t.mode_lambda, own.mode_lambda);
+                assert_eq!(a.0 * b.1, b.0 * a.1, "effort {effort} q {q}");
+            }
+            for q in [90u8, 140, 255] {
+                let t = own.at_q(q);
+                assert_eq!(t.key_q(q), (u32::from(q) * 3 / 5) as u8);
+                assert_eq!(t.sad_lambda_div, 40);
+                assert_eq!(t.mode_lambda.0 * 8, t.mode_lambda.1);
+            }
+            let mut last = (0.75f64, 26u32, value(own.mode_lambda));
+            for q in 50..=90u8 {
+                let t = own.at_q(q);
+                let now = (
+                    f64::from(t.key_q_scale.0) / f64::from(t.key_q_scale.1),
+                    t.sad_lambda_div,
+                    value(t.mode_lambda),
+                );
+                assert!(now.0 <= last.0 && now.1 >= last.1 && now.2 <= last.2);
+                last = now;
+            }
+        }
+        let top = EncTuning::for_effort(4);
+        assert_eq!(top.at_q(40), top);
+        assert_eq!(top.at_q(200), top);
     }
 
     /// The closed-loop keyframe plan is the same at every worker count

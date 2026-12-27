@@ -50,12 +50,21 @@ use crate::tokens::{
 pub(crate) const LAMBDA: (u64, u64) = (1, 16);
 
 /// Lagrange multiplier of the block-level decisions ([`block_rd`]:
-/// transform size, coding against skipping), same unit as [`LAMBDA`].
-/// Larger than the per-coefficient one: a block decision also sets
-/// what every later frame predicts from, and measured over the test
-/// clips (fractal zoom, synthetic patterns, two textured pans) 3/16
-/// gave the lowest rate at equal quality of 1/64 .. 1/3.
+/// transform size, coding against skipping, modes, partitions), same
+/// unit as [`LAMBDA`]. Larger than the per-coefficient one: a block
+/// decision also sets what every later frame predicts from, and
+/// measured over the test clips 3/16 gave the lowest rate at equal
+/// quality of 1/8 .. 1/2.
 pub(crate) const MODE_LAMBDA: (u64, u64) = (3, 16);
+
+/// The quantiser of the rate-distortion search ([`RdoqModel::tuned`]):
+/// its per-coefficient multiplier, and the rounding offset of the
+/// scalar quantiser in 1/64 of a step (32 rounds to nearest; a smaller
+/// offset widens the zero bin — a level that barely rounds up costs
+/// more bits than the error it removes). Measured over the test clips
+/// against (4, 32): 5 % fewer bytes at equal quality.
+const TUNED_LAMBDA: (u64, u64) = (5, 32);
+const TUNED_ROUNDING: i64 = 24;
 
 /// `-256 log2( p / 256 )` in 1/256 bit (the entropy model's table,
 /// shared so the two elections agree on what a bit costs).
@@ -103,6 +112,10 @@ pub(crate) struct RdoqModel {
     /// `[..][more_coefs bit]`.
     more: Box<CellCosts<2>>,
     bit_depth: u32,
+    /// The per-coefficient Lagrange multiplier ([`LAMBDA`]).
+    lambda: (u64, u64),
+    /// Rounding offset of [`Self::quantize`] in 1/64 of a step.
+    rounding: i64,
 }
 
 impl RdoqModel {
@@ -131,6 +144,42 @@ impl RdoqModel {
             token,
             more,
             bit_depth,
+            lambda: LAMBDA,
+            rounding: 32,
+        }
+    }
+
+    /// [`Self::new`] with the multiplier and the rounding offset of
+    /// the rate-distortion search.
+    pub fn tuned(coef_probs: &CoefProbs, bit_depth: u32) -> Self {
+        Self {
+            lambda: TUNED_LAMBDA,
+            rounding: TUNED_ROUNDING,
+            ..Self::new(coef_probs, bit_depth)
+        }
+    }
+
+    /// Scalar quantisation of one block under this model's rounding
+    /// offset ([`crate::fwd_transform::quantize_block_tx`] when it
+    /// rounds to nearest).
+    pub fn quantize(&self, coefs: &mut [i64], dc_quant: i32, ac_quant: i32, tx_sz: u32) {
+        if self.rounding == 32 {
+            crate::fwd_transform::quantize_block_tx(
+                coefs,
+                dc_quant,
+                ac_quant,
+                tx_sz,
+                self.bit_depth,
+            );
+            return;
+        }
+        let dq_denom: i64 = if tx_sz == 3 { 2 } else { 1 };
+        let max_tok = crate::fwd_transform::max_codeable_coef(self.bit_depth);
+        for (i, c) in coefs.iter_mut().enumerate() {
+            let q = i64::from(if i == 0 { dc_quant } else { ac_quant });
+            let a = c.abs() * dq_denom;
+            let t = ((64 * a + q * self.rounding) / (64 * q)).min(max_tok);
+            *c = if *c < 0 { -t } else { t };
         }
     }
 
@@ -144,6 +193,75 @@ impl RdoqModel {
         u64::from(self.token[tx][pt][rf][band][ctx][tok as usize])
             + extra_bits_cost(tok, mag, self.bit_depth)
             + 256
+    }
+}
+
+impl RdoqModel {
+    /// Cost (1/256 bit) of coding the quantised levels `lvl` (raster
+    /// order) of one block exactly as §6.4.24 walks them: a
+    /// `more_coefs` flag wherever the previous token was not a zero,
+    /// one token per position up to the last non-zero level, the
+    /// closing flag. `dc_ctx` is the above/left non-zero context of
+    /// the first position.
+    pub fn block_rate(
+        &self,
+        lvl: &[i64],
+        plane: usize,
+        tx_sz: u32,
+        tx_type: u8,
+        is_inter: bool,
+        dc_ctx: usize,
+    ) -> u64 {
+        let tx = tx_sz as usize;
+        let pt = usize::from(plane > 0);
+        let rf = usize::from(is_inter);
+        let scan = get_scan(plane, tx_sz, tx_type);
+        let effective = if plane > 0 || tx_sz == 3 {
+            DCT_DCT
+        } else {
+            tx_type
+        };
+        let mut eob = 0usize;
+        for (c, &p) in scan.iter().enumerate() {
+            if lvl[p as usize] != 0 {
+                eob = c + 1;
+            }
+        }
+        let class = |pos: usize| -> usize {
+            let m = lvl[pos].unsigned_abs() as u32;
+            let tok = if m == 0 {
+                ZERO_TOKEN
+            } else {
+                token_for_magnitude(m)
+            };
+            usize::from(ENERGY_CLASS[tok as usize])
+        };
+        let mut cost = 0u64;
+        let mut check_eob = true;
+        for c in 0..=eob {
+            if c == scan.len() {
+                break;
+            }
+            let pos = scan[c] as usize;
+            let band = coef_band(c, tx_sz);
+            let ctx = if c == 0 {
+                dc_ctx
+            } else {
+                let (n0, n1) = token_cache_neighbours(c, pos, tx_sz, effective);
+                (1 + class(n0) + class(n1)) >> 1
+            };
+            if c == eob {
+                cost += u64::from(self.more[tx][pt][rf][band][ctx][0]);
+                break;
+            }
+            if check_eob {
+                cost += u64::from(self.more[tx][pt][rf][band][ctx][1]);
+            }
+            let m = lvl[pos].unsigned_abs() as u32;
+            cost += self.mag_cost(tx, pt, rf, band, ctx, m);
+            check_eob = m != 0;
+        }
+        cost
     }
 }
 
@@ -242,6 +360,7 @@ pub(crate) fn block_rd(
     tx_sz: u32,
     dc_q: i32,
     ac_q: i32,
+    model: Option<(&RdoqModel, bool, u8)>,
 ) -> BlockRd {
     let tx = tx_sz as usize;
     let n = orig.len();
@@ -273,10 +392,16 @@ pub(crate) fn block_rd(
     }
     let acq = ac_q as u64;
     let lambda = MODE_LAMBDA.0 * acq * acq * g_ref / MODE_LAMBDA.1;
+    let rate = match model {
+        Some((m, is_inter, tx_type)) => {
+            m.block_rate(lvl, plane, tx_sz, tx_type, is_inter, 1) * lambda / 256
+        }
+        None => bits * lambda,
+    };
     BlockRd {
         coded: scale(coded),
         zeroed: scale(zeroed),
-        rate: bits * lambda,
+        rate,
     }
 }
 
@@ -320,8 +445,8 @@ pub(crate) fn rdoq_block(model: &RdoqModel, b: &RdoqBlock<'_>, lvl: &mut [i64]) 
     let g_mean: u64 = g.iter().sum::<u64>() / seg_eob as u64;
     let acq = b.ac_q as u64;
     let rhs_scale: u128 =
-        u128::from(LAMBDA.0) * u128::from(acq * acq) * u128::from(g_mean) * (dd * dd) as u128;
-    let lhs_scale: u128 = 256 * u128::from(LAMBDA.1);
+        u128::from(model.lambda.0) * u128::from(acq * acq) * u128::from(g_mean) * (dd * dd) as u128;
+    let lhs_scale: u128 = 256 * u128::from(model.lambda.1);
     let accept = |delta_d: i128, gain: u64, delta_r: i128| -> bool {
         if delta_r <= 0 {
             return false;

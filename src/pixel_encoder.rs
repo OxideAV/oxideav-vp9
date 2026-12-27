@@ -1309,22 +1309,20 @@ pub(crate) fn plan_keyframe_tree(
     plan
 }
 
-/// [`plan_keyframe_tree`] by **rate-distortion**: every node from
-/// `BLOCK_64X64` down is costed as one leaf — for each of its two
-/// largest transform sizes, the intra modes with the least prediction
-/// SAD, then the residual's distortion after quantisation plus
-/// `lambda` times its estimated token bits ([`crate::rdoq::block_rd`])
-/// — and compared with the sum of its four children plus the split's
-/// syntax. A node whose residual quantises away entirely stays whole.
-/// Predictions read the source planes (the neighbours a good
-/// reconstruction approximates), so the plan is a pure function of the
-/// frame; the encode that follows replays it against the true
-/// reconstruction.
+/// [`plan_keyframe_tree`] by **rate-distortion**, closed-loop: every
+/// node from `BLOCK_64X64` down is coded as one leaf — for each of its
+/// two largest transform sizes, the intra modes ranked by prediction
+/// error, the best few of them predicted from the true reconstruction,
+/// transformed with the transform type the mode implies, quantised and
+/// reconstructed, and costed as squared error plus `lambda` times the
+/// token and mode bits — and compared with the sum of its four
+/// children plus the split's syntax. A node whose residual quantises
+/// away entirely stays whole.
 ///
-/// The quadrant-mean rule of [`plan_keyframe_tree`] keeps almost every
-/// block at 64x64 with 32x32 transforms (the means of an edge-crossed
-/// block rarely differ by a whole quantizer step); here a block is as
-/// small as its detail pays for and as large as flat content allows.
+/// A superblock reads only the reconstruction and modes of its left,
+/// above and above-left neighbours, so `threads` workers plan
+/// superblock rows as a wavefront (each row one superblock behind the
+/// row above); the plan does not depend on the worker count.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_keyframe_tree_rd(
     targets: &[Plane; 3],
@@ -1335,9 +1333,12 @@ pub(crate) fn plan_keyframe_tree_rd(
     bit_depth: u32,
     base_q_idx: u8,
     threads: usize,
+    tile_cols_log2: u8,
+    top_modes: usize,
 ) -> crate::frame_writer::KeyframeTreePlan {
     use crate::frame_writer::KeyframeTreePlan;
     use crate::residual::BLOCK_64X64;
+    use std::sync::{Condvar, Mutex};
 
     let quant = QuantizationParams {
         base_q_idx,
@@ -1356,42 +1357,160 @@ pub(crate) fn plan_keyframe_tree_rd(
     };
     let new_planner = || IntraRdPlanner {
         targets,
-        scratch: [targets[0].clone(), targets[1].clone(), targets[2].clone()],
+        recon: ReconState::new(mi_cols, mi_rows, ssx, ssy, bit_depth),
+        modes: vec![0u8; (mi_rows * mi_cols) as usize],
         mi_rows,
         mi_cols,
         ssx,
         ssy,
         bit_depth,
+        tile_cols_log2: u32::from(tile_cols_log2),
         quant: [q(0), q(1), q(2)],
         bit: crate::rdoq::mode_lambda(q(0).1),
+        model: crate::rdoq::RdoqModel::tuned(&crate::coef_probs::DEFAULT_COEF_PROBS, bit_depth),
+        top_modes: top_modes.max(1),
+        saved: Default::default(),
+        held: Default::default(),
     };
     let mut plan = KeyframeTreePlan {
         tx_mode: crate::compressed::TxMode::TxModeSelect,
         partitions: std::collections::HashMap::new(),
         leaves: std::collections::HashMap::new(),
     };
-    // Every superblock is planned from the source alone, so they are
-    // independent: one planner per worker, superblocks handed out by a
-    // shared counter, the subtrees merged afterwards (the maps are
-    // keyed by position, so the order of merging is immaterial).
-    let roots: Vec<(u32, u32)> = (0..mi_rows)
-        .step_by(8)
-        .flat_map(|r| (0..mi_cols).step_by(8).map(move |c| (r, c)))
-        .collect();
-    let workers = threads.min(roots.len());
+    let sb_rows = mi_rows.div_ceil(8) as usize;
+    let sb_cols = mi_cols.div_ceil(8) as usize;
+    let workers = threads.min(sb_rows).max(1);
     let subtrees: Vec<IntraSubtree> = if workers > 1 {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|scope| {
+        // The shared picture of everything planned so far, and how far
+        // each superblock row has got (`usize::MAX` marks a row a
+        // worker holds).
+        struct Shared {
+            recon: ReconState,
+            modes: Vec<u8>,
+            done: Vec<usize>,
+            taken: Vec<bool>,
+        }
+        let shared = Mutex::new(Shared {
+            recon: ReconState::new(mi_cols, mi_rows, ssx, ssy, bit_depth),
+            modes: vec![0u8; (mi_rows * mi_cols) as usize],
+            done: vec![0; sb_rows],
+            taken: vec![false; sb_rows],
+        });
+        let wake = Condvar::new();
+        // The samples and modes a superblock reads from its
+        // neighbours: the row above (from the above-left corner on)
+        // and the column to the left.
+        let borders = |from: &ReconState,
+                       from_modes: &[u8],
+                       to: &mut ReconState,
+                       to_modes: &mut [u8],
+                       sr: usize,
+                       sc: usize| {
+            for plane in 0..3 {
+                let (sx, sy) = (usize::from(plane > 0 && ssx), usize::from(plane > 0 && ssy));
+                let (x0, y0) = ((sc * 64) >> sx, (sr * 64) >> sy);
+                let (w, h) = (64 >> sx, 64 >> sy);
+                let pw = from.planes[plane].width();
+                let ph = from.planes[plane].samples().len() / pw;
+                let (src, dst) = (from.planes[plane].samples(), to.planes[plane].samples_mut());
+                if y0 > 0 {
+                    let xa = x0.saturating_sub(1);
+                    let xb = (x0 + w).min(pw);
+                    let at = (y0 - 1) * pw;
+                    dst[at + xa..at + xb].copy_from_slice(&src[at + xa..at + xb]);
+                }
+                if x0 > 0 {
+                    for y in y0..(y0 + h).min(ph) {
+                        dst[y * pw + x0 - 1] = src[y * pw + x0 - 1];
+                    }
+                }
+            }
+            let mc = mi_cols as usize;
+            let (r0, c0) = (sr * 8, sc * 8);
+            if r0 > 0 {
+                for c in c0..(c0 + 8).min(mc) {
+                    to_modes[(r0 - 1) * mc + c] = from_modes[(r0 - 1) * mc + c];
+                }
+            }
+            if c0 > 0 {
+                for r in r0..(r0 + 8).min(mi_rows as usize) {
+                    to_modes[r * mc + c0 - 1] = from_modes[r * mc + c0 - 1];
+                }
+            }
+        };
+        let publish = |from: &ReconState,
+                       from_modes: &[u8],
+                       to: &mut ReconState,
+                       to_modes: &mut [u8],
+                       sr: usize,
+                       sc: usize| {
+            for plane in 0..3 {
+                let (sx, sy) = (usize::from(plane > 0 && ssx), usize::from(plane > 0 && ssy));
+                let (x0, y0) = ((sc * 64) >> sx, (sr * 64) >> sy);
+                let pw = from.planes[plane].width();
+                let ph = from.planes[plane].samples().len() / pw;
+                let (xb, yb) = ((x0 + (64 >> sx)).min(pw), (y0 + (64 >> sy)).min(ph));
+                let (src, dst) = (from.planes[plane].samples(), to.planes[plane].samples_mut());
+                for y in y0..yb {
+                    dst[y * pw + x0..y * pw + xb].copy_from_slice(&src[y * pw + x0..y * pw + xb]);
+                }
+            }
+            let mc = mi_cols as usize;
+            for r in sr * 8..(sr * 8 + 8).min(mi_rows as usize) {
+                for c in sc * 8..(sc * 8 + 8).min(mc) {
+                    to_modes[r * mc + c] = from_modes[r * mc + c];
+                }
+            }
+        };
+        let mut rows: Vec<(usize, Vec<IntraSubtree>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..workers)
                 .map(|_| {
                     scope.spawn(|| {
                         let mut planner = new_planner();
-                        let mut out = Vec::new();
-                        loop {
-                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(&(r, c)) = roots.get(i) else { break };
-                            out.push(planner.node(r, c, BLOCK_64X64));
+                        let mut out: Vec<(usize, Vec<IntraSubtree>)> = Vec::new();
+                        let mut guard = shared.lock().expect("intra plan state");
+                        while let Some(sr) = (0..sb_rows).find(|&r| !guard.taken[r]) {
+                            guard.taken[sr] = true;
+                            let mut row = Vec::with_capacity(sb_cols);
+                            for sc in 0..sb_cols {
+                                while sr > 0 && guard.done[sr - 1] < (sc + 2).min(sb_cols) {
+                                    guard = wake.wait(guard).expect("intra plan state");
+                                }
+                                {
+                                    let g = &*guard;
+                                    borders(
+                                        &g.recon,
+                                        &g.modes,
+                                        &mut planner.recon,
+                                        &mut planner.modes,
+                                        sr,
+                                        sc,
+                                    );
+                                }
+                                drop(guard);
+                                row.push(planner.node(
+                                    (sr * 8) as u32,
+                                    (sc * 8) as u32,
+                                    BLOCK_64X64,
+                                ));
+                                guard = shared.lock().expect("intra plan state");
+                                {
+                                    let g = &mut *guard;
+                                    publish(
+                                        &planner.recon,
+                                        &planner.modes,
+                                        &mut g.recon,
+                                        &mut g.modes,
+                                        sr,
+                                        sc,
+                                    );
+                                    g.done[sr] = sc + 1;
+                                }
+                                wake.notify_all();
+                            }
+                            out.push((sr, row));
                         }
+                        drop(guard);
                         out
                     })
                 })
@@ -1400,12 +1519,14 @@ pub(crate) fn plan_keyframe_tree_rd(
                 .into_iter()
                 .flat_map(|h| h.join().expect("intra plan worker panicked"))
                 .collect()
-        })
+        });
+        rows.sort_by_key(|r| r.0);
+        rows.into_iter().flat_map(|r| r.1).collect()
     } else {
         let mut planner = new_planner();
-        roots
-            .iter()
-            .map(|&(r, c)| planner.node(r, c, BLOCK_64X64))
+        (0..sb_rows)
+            .flat_map(|sr| (0..sb_cols).map(move |sc| (sr, sc)))
+            .map(|(sr, sc)| planner.node((sr * 8) as u32, (sc * 8) as u32, BLOCK_64X64))
             .collect()
     };
     for sub in subtrees {
@@ -1423,130 +1544,296 @@ struct IntraSubtree {
     leaves: Vec<((u32, u32), crate::frame_writer::TreeLeafPlan)>,
 }
 
-/// Frame-level state of the [`plan_keyframe_tree_rd`] recursion.
+/// One plane group's best way of coding a leaf at one transform size.
+#[derive(Clone, Copy)]
+struct IntraPick {
+    cost: u64,
+    mode: u8,
+    all_zero: bool,
+}
+
+/// Frame-level state of the [`plan_keyframe_tree_rd`] recursion: a
+/// closed-loop planner. Every candidate is predicted from the
+/// reconstruction the decoder will hold at that point, transformed,
+/// quantised and reconstructed, and costed as squared error plus
+/// `lambda` times its token and mode bits.
 struct IntraRdPlanner<'t> {
     targets: &'t [Plane; 3],
-    /// A copy of the targets every trial predicts into and restores.
-    scratch: [Plane; 3],
+    /// The reconstruction of everything decided so far.
+    recon: ReconState,
+    /// Luma mode per MI of the decided leaves (mode-cost contexts).
+    modes: Vec<u8>,
     mi_rows: u32,
     mi_cols: u32,
     ssx: bool,
     ssy: bool,
     bit_depth: u32,
+    tile_cols_log2: u32,
     /// `(dc_q, ac_q)` per plane.
     quant: [(i32, i32); 3],
     /// The cost of one syntax bit ([`crate::rdoq::mode_lambda`]).
     bit: u64,
+    /// Token rates under the bank the keyframe codes against.
+    model: crate::rdoq::RdoqModel,
+    /// Modes given the full rate-distortion evaluation, of the ten
+    /// ranked by prediction error.
+    top_modes: usize,
+    /// Saved reconstructions of a node's whole-leaf candidate, per
+    /// partition depth and plane.
+    saved: [[Vec<u16>; 3]; 4],
+    /// The best candidate so far of the evaluation in progress.
+    held: [Vec<u16>; 3],
+}
+
+/// Copy the `w x h` region at `(x, y)` of `plane` into `out`.
+fn save_region(plane: &Plane, x: usize, y: usize, w: usize, h: usize, out: &mut Vec<u16>) {
+    out.clear();
+    let pw = plane.width();
+    let s = plane.samples();
+    for i in 0..h {
+        let at = (y + i) * pw + x;
+        out.extend_from_slice(&s[at..at + w]);
+    }
+}
+
+/// Write a region saved by [`save_region`] back.
+fn restore_region(plane: &mut Plane, x: usize, y: usize, w: usize, h: usize, saved: &[u16]) {
+    let pw = plane.width();
+    let s = plane.samples_mut();
+    for i in 0..h {
+        let at = (y + i) * pw + x;
+        s[at..at + w].copy_from_slice(&saved[i * w..(i + 1) * w]);
+    }
 }
 
 impl IntraRdPlanner<'_> {
-    /// Estimated bits of a leaf's mode + transform-size syntax, and of
-    /// one partition symbol.
-    const LEAF_BITS: u64 = 6;
+    /// Estimated bits of one partition symbol.
     const PARTITION_BITS: u64 = 2;
 
-    /// Distortion + rate of coding the leaf with the given transform
-    /// size and modes; the second value is whether every block
-    /// quantised to zero.
-    fn leaf_cost(
+    /// The plane rectangle `(x, y, w, h)` of a leaf.
+    fn rect(&self, r: u32, c: u32, bsize: u8, plane: usize) -> (usize, usize, usize, usize) {
+        let n8 = usize::from(crate::partition::NUM_8X8_BLOCKS_WIDE_LOOKUP[bsize as usize]);
+        let (sx, sy) = (
+            usize::from(plane > 0 && self.ssx),
+            usize::from(plane > 0 && self.ssy),
+        );
+        (
+            (c as usize * 8) >> sx,
+            (r as usize * 8) >> sy,
+            (n8 * 8) >> sx,
+            (n8 * 8) >> sy,
+        )
+    }
+
+    /// The transform blocks `(sx, sy)` of one plane of a leaf in
+    /// §6.4.21 order.
+    fn tx_blocks(
+        &self,
+        r: u32,
+        c: u32,
+        bsize: u8,
+        plane: usize,
+        tx_sz: u32,
+    ) -> impl Iterator<Item = (u32, u32)> + use<> {
+        let (x0, y0, w, h) = self.rect(r, c, bsize, plane);
+        let n0 = 4usize << tx_sz;
+        let (nx, ny) = (w.div_ceil(n0), h.div_ceil(n0));
+        (0..ny)
+            .flat_map(move |j| (0..nx).map(move |i| ((x0 + i * n0) as u32, (y0 + j * n0) as u32)))
+    }
+
+    /// Prediction error (sum of absolute differences) of `mode` over
+    /// one plane of a leaf, each transform block predicted from the
+    /// reconstruction outside the leaf and the source inside it.
+    fn mode_sad(&mut self, r: u32, c: u32, bsize: u8, plane: usize, tx_sz: u32, mode: u8) -> u64 {
+        let pm = PredMode::from_raw(mode).expect("mode in range");
+        let tile_start = crate::partition::tile_col_bounds(self.mi_cols, self.tile_cols_log2, c).0;
+        let n0 = 4usize << tx_sz;
+        let pw = self.targets[plane].width();
+        let mut sad = 0u64;
+        for (sx, sy) in self.tx_blocks(r, c, bsize, plane, tx_sz) {
+            self.recon
+                .predict_block(r, c, bsize, plane, tx_sz, sx, sy, pm, tile_start);
+            let ts = self.targets[plane].samples();
+            let ps = self.recon.planes[plane].samples_mut();
+            for i in 0..n0 {
+                let at = (sy as usize + i) * pw + sx as usize;
+                let mut row = 0u32;
+                for (p, &t) in ps[at..at + n0].iter_mut().zip(&ts[at..at + n0]) {
+                    row += u32::from(p.abs_diff(t));
+                    *p = t;
+                }
+                sad += u64::from(row);
+            }
+        }
+        sad
+    }
+
+    /// Code one plane of a leaf with `mode` at `tx_sz` into the
+    /// reconstruction: squared error (in `1/256` units) plus `lambda`
+    /// times the token bits, and whether every block quantised to zero.
+    fn code_plane(
         &mut self,
         r: u32,
         c: u32,
         bsize: u8,
-        tx_size: u32,
-        modes: (u8, u8),
+        plane: usize,
+        tx_sz: u32,
+        mode: u8,
     ) -> (u64, bool) {
-        use crate::residual::{
-            NUM_4X4_BLOCKS_HIGH_LOOKUP, NUM_4X4_BLOCKS_WIDE_LOOKUP, get_uv_tx_size,
+        let pm = PredMode::from_raw(mode).expect("mode in range");
+        let tile_start = crate::partition::tile_col_bounds(self.mi_cols, self.tile_cols_log2, c).0;
+        let tx_type = if plane > 0 || tx_sz == 3 {
+            DCT_DCT
+        } else {
+            crate::reconstruct::tx_type_for_intra(pm)
         };
-        let mut cost = 0u64;
-        let mut all_zero = true;
+        let n0 = 4usize << tx_sz;
+        let (dc_q, ac_q) = self.quant[plane];
+        let pw = self.targets[plane].width();
         let mut block = [0i64; 32 * 32];
         let mut orig = [0i64; 32 * 32];
-        for plane in 0..3usize {
-            let (sub_x, sub_y) = (plane > 0 && self.ssx, plane > 0 && self.ssy);
-            let tx_sz = if plane == 0 {
-                tx_size
-            } else {
-                get_uv_tx_size(tx_size, bsize, self.ssx, self.ssy)
-            };
-            let mode = PredMode::from_raw(if plane == 0 { modes.0 } else { modes.1 })
-                .expect("mode in range");
-            let plane_sz = get_plane_block_size(bsize, plane, self.ssx, self.ssy);
-            let n4w = NUM_4X4_BLOCKS_WIDE_LOOKUP[plane_sz as usize];
-            let n4h = NUM_4X4_BLOCKS_HIGH_LOOKUP[plane_sz as usize];
-            let step = 1u32 << tx_sz;
-            let base_x = ((c * 8) >> u32::from(sub_x)) as usize;
-            let base_y = ((r * 8) >> u32::from(sub_y)) as usize;
-            let max_x = ((self.mi_cols * 8) >> u32::from(sub_x)) as usize - 1;
-            let max_y = ((self.mi_rows * 8) >> u32::from(sub_y)) as usize - 1;
-            let n0 = 4usize << tx_sz;
-            let (dc_q, ac_q) = self.quant[plane];
-            let pw = self.targets[plane].width();
-            let mut y = 0u32;
-            while y < n4h {
-                let mut x = 0u32;
-                while x < n4w {
-                    let sx = base_x + (4 * x) as usize;
-                    let sy = base_y + (4 * y) as usize;
-                    if sx + n0 - 1 <= max_x && sy + n0 - 1 <= max_y {
-                        predict_intra(
-                            &mut self.scratch[plane],
-                            sx,
-                            sy,
-                            c > 0 || x > 0,
-                            r > 0 || y > 0,
-                            x + step < n4w,
-                            tx_sz,
-                            mode,
-                            max_x,
-                            max_y,
-                            self.bit_depth,
-                        );
-                        let ts = self.targets[plane].samples();
-                        let ps = self.scratch[plane].samples_mut();
-                        let blk = &mut block[..n0 * n0];
-                        for (i, out) in blk.chunks_exact_mut(n0).enumerate() {
-                            let at = (sy + i) * pw + sx;
-                            for ((o, &t), p) in out
-                                .iter_mut()
-                                .zip(&ts[at..at + n0])
-                                .zip(&mut ps[at..at + n0])
-                            {
-                                *o = i64::from(t) - i64::from(*p);
-                                // Restore the source sample for the
-                                // next block's neighbours.
-                                *p = t;
-                            }
-                        }
-                        crate::fwd_transform::forward_dct_2d_folded(blk, tx_sz + 2);
-                        let org = &mut orig[..n0 * n0];
-                        org.copy_from_slice(blk);
-                        crate::fwd_transform::quantize_block_tx(
-                            blk,
-                            dc_q,
-                            ac_q,
-                            tx_sz,
-                            self.bit_depth,
-                        );
-                        all_zero &= blk.iter().all(|&v| v == 0);
-                        let b = crate::rdoq::block_rd(org, blk, plane, tx_sz, dc_q, ac_q);
-                        cost += b.coded + b.rate;
+        let mut sse = 0u64;
+        let mut rate = 0u64;
+        let mut all_zero = true;
+        let mut dc_ctx = 1usize;
+        for (sx, sy) in self.tx_blocks(r, c, bsize, plane, tx_sz) {
+            self.recon
+                .predict_block(r, c, bsize, plane, tx_sz, sx, sy, pm, tile_start);
+            let blk = &mut block[..n0 * n0];
+            {
+                let ts = self.targets[plane].samples();
+                let ps = self.recon.planes[plane].samples();
+                for (i, out) in blk.chunks_exact_mut(n0).enumerate() {
+                    let at = (sy as usize + i) * pw + sx as usize;
+                    for ((o, &t), &p) in out.iter_mut().zip(&ts[at..at + n0]).zip(&ps[at..at + n0])
+                    {
+                        *o = i64::from(t) - i64::from(p);
                     }
-                    x += step;
                 }
-                y += step;
+            }
+            if tx_type == DCT_DCT {
+                crate::fwd_transform::forward_dct_2d_folded(blk, tx_sz + 2);
+            } else {
+                crate::fwd_transform::forward_transform_2d(blk, tx_sz + 2, tx_type);
+            }
+            let org = &mut orig[..n0 * n0];
+            org.copy_from_slice(blk);
+            self.model.quantize(blk, dc_q, ac_q, tx_sz);
+            crate::rdoq::rdoq_block(
+                &self.model,
+                &crate::rdoq::RdoqBlock {
+                    orig: org,
+                    tx_sz,
+                    tx_type,
+                    plane,
+                    is_inter: false,
+                    dc_q,
+                    ac_q,
+                },
+                blk,
+            );
+            let zero = blk.iter().all(|&v| v == 0);
+            rate += self
+                .model
+                .block_rate(blk, plane, tx_sz, tx_type, false, dc_ctx);
+            dc_ctx = if zero { 0 } else { 2 };
+            if !zero {
+                all_zero = false;
+                reconstruct_block(
+                    &mut self.recon.planes[plane],
+                    sx as usize,
+                    sy as usize,
+                    tx_sz,
+                    blk,
+                    dc_q,
+                    ac_q,
+                    tx_type,
+                    false,
+                    self.bit_depth,
+                );
+            }
+            let ts = self.targets[plane].samples();
+            let ps = self.recon.planes[plane].samples();
+            for i in 0..n0 {
+                let at = (sy as usize + i) * pw + sx as usize;
+                let mut row = 0u64;
+                for (&p, &t) in ps[at..at + n0].iter().zip(&ts[at..at + n0]) {
+                    let d = u64::from(p.abs_diff(t));
+                    row += d * d;
+                }
+                sse += row;
             }
         }
-        (cost, all_zero)
+        (sse * 256 + self.bit * rate / 256, all_zero)
+    }
+
+    /// The best mode of one plane group (`planes`: luma, or both
+    /// chroma planes) of a leaf at `tx_sz`, left in the reconstruction.
+    /// `mode_bits( mode )` is the mode's syntax cost in `1/256` bit.
+    fn pick(
+        &mut self,
+        r: u32,
+        c: u32,
+        bsize: u8,
+        planes: std::ops::Range<usize>,
+        tx_sz: u32,
+        mode_bits: &dyn Fn(u8) -> u64,
+    ) -> IntraPick {
+        let mut ranked = [(0u64, 0u8); 10];
+        for (m, slot) in ranked.iter_mut().enumerate() {
+            let mut sad = 0;
+            for plane in planes.clone() {
+                sad += self.mode_sad(r, c, bsize, plane, tx_sz, m as u8);
+            }
+            // The prediction error a mode has to beat grows with what
+            // it costs to signal.
+            let lam_sad = ((self.bit / 256) as f64).sqrt() as u64;
+            *slot = (sad * 256 + lam_sad * mode_bits(m as u8), m as u8);
+        }
+        ranked.sort_unstable();
+        let mut best: Option<IntraPick> = None;
+        let tried = self.top_modes.min(ranked.len());
+        for (k, &(_, mode)) in ranked[..tried].iter().enumerate() {
+            let mut cost = self.bit * mode_bits(mode) / 256;
+            let mut all_zero = true;
+            for plane in planes.clone() {
+                let (d, z) = self.code_plane(r, c, bsize, plane, tx_sz, mode);
+                cost += d;
+                all_zero &= z;
+            }
+            let better = best.is_none_or(|b| cost < b.cost);
+            if better {
+                best = Some(IntraPick {
+                    cost,
+                    mode,
+                    all_zero,
+                });
+            }
+            // Keep the winner's samples: hold them when a later
+            // candidate will overwrite them, put them back at the end.
+            if better && k + 1 < tried {
+                for plane in planes.clone() {
+                    let (x, y, w, h) = self.rect(r, c, bsize, plane);
+                    save_region(&self.recon.planes[plane], x, y, w, h, &mut self.held[plane]);
+                }
+            } else if !better && k + 1 == tried {
+                for plane in planes.clone() {
+                    let (x, y, w, h) = self.rect(r, c, bsize, plane);
+                    restore_region(&mut self.recon.planes[plane], x, y, w, h, &self.held[plane]);
+                }
+            }
+        }
+        best.expect("at least one mode is tried")
     }
 
     fn node(&mut self, r: u32, c: u32, bsize: u8) -> IntraSubtree {
         use crate::frame_writer::TreeLeafPlan;
+        use crate::mode_info::{INTRA_MODE_TREE, KF_UV_MODE_PROBS, KF_Y_MODE_PROBS};
         use crate::partition::{
             NUM_8X8_BLOCKS_WIDE_LOOKUP, PARTITION_NONE, PARTITION_SPLIT, SUBSIZE_LOOKUP,
         };
-        use crate::residual::{BLOCK_8X8 as B8, MAX_TXSIZE_LOOKUP};
+        use crate::residual::{BLOCK_8X8 as B8, MAX_TXSIZE_LOOKUP, get_uv_tx_size};
         let mut out = IntraSubtree {
             cost: 0,
             partitions: Vec::new(),
@@ -1558,27 +1845,61 @@ impl IntraRdPlanner<'_> {
         let n8 = u32::from(NUM_8X8_BLOCKS_WIDE_LOOKUP[bsize as usize]);
         let half = n8 >> 1;
         let contained = r + n8 <= self.mi_rows && c + n8 <= self.mi_cols;
+        let depth = (crate::residual::BLOCK_64X64 - bsize) as usize / 3;
 
         // The node as one leaf: its two largest transform sizes.
         let mut whole: Option<(u64, bool, TreeLeafPlan)> = None;
         if contained {
+            let mi_cols = self.mi_cols as usize;
+            let cell = r as usize * mi_cols + c as usize;
+            let tile_start =
+                crate::partition::tile_col_bounds(self.mi_cols, self.tile_cols_log2, c).0;
+            let above = if r > 0 { self.modes[cell - mi_cols] } else { 0 };
+            let left = if c > tile_start {
+                self.modes[cell - 1]
+            } else {
+                0
+            };
+            let y_bits = move |m: u8| -> u64 {
+                let row = &KF_Y_MODE_PROBS[above as usize][left as usize];
+                u64::from(crate::mode_writer::tree_cost(
+                    &INTRA_MODE_TREE,
+                    i32::from(m),
+                    |n| row[n],
+                ))
+            };
             let max_tx = MAX_TXSIZE_LOOKUP[bsize as usize];
+            let mut uv_done: Option<(u32, IntraPick)> = None;
             for tx_size in (max_tx.saturating_sub(1)..=max_tx).rev() {
-                let modes = select_leaf_modes(
-                    &mut self.scratch,
-                    self.targets,
-                    r,
-                    c,
-                    bsize,
-                    tx_size,
-                    self.mi_rows,
-                    self.mi_cols,
-                    self.ssx,
-                    self.ssy,
-                    self.bit_depth,
-                );
-                let (rd, all_zero) = self.leaf_cost(r, c, bsize, tx_size, modes);
-                let cost = rd + self.bit * Self::LEAF_BITS;
+                let y = self.pick(r, c, bsize, 0..1, tx_size, &y_bits);
+                let uv_tx = get_uv_tx_size(tx_size, bsize, self.ssx, self.ssy);
+                let y_mode = y.mode;
+                let uv_bits = move |m: u8| -> u64 {
+                    let row = &KF_UV_MODE_PROBS[y_mode as usize];
+                    u64::from(crate::mode_writer::tree_cost(
+                        &INTRA_MODE_TREE,
+                        i32::from(m),
+                        |n| row[n],
+                    ))
+                };
+                // The chroma planes depend on the luma choice only
+                // through the cost of signalling their mode: one
+                // evaluation per chroma transform size.
+                let uv = match uv_done {
+                    Some((t, pick)) if t == uv_tx => pick,
+                    _ => {
+                        let pick = self.pick(r, c, bsize, 1..3, uv_tx, &uv_bits);
+                        // A second transform size may overwrite the
+                        // chroma planes: keep this result's samples.
+                        uv_done = Some((uv_tx, pick));
+                        pick
+                    }
+                };
+                // Transform-size syntax: about one bit per step below
+                // the largest, plus the skip flag.
+                let syntax = 1 + u64::from(max_tx - tx_size) + u64::from(tx_size > 0);
+                let cost = y.cost + uv.cost + self.bit * syntax;
+                let all_zero = y.all_zero && uv.all_zero;
                 if whole.as_ref().is_none_or(|w| cost < w.0) {
                     whole = Some((
                         cost,
@@ -1586,19 +1907,36 @@ impl IntraRdPlanner<'_> {
                         TreeLeafPlan {
                             mi_size: bsize,
                             tx_size,
-                            y_mode: modes.0,
-                            uv_mode: modes.1,
+                            y_mode: y.mode,
+                            uv_mode: uv.mode,
                             skip: false,
                             segment_id: 0,
                         },
                     ));
+                    for plane in 0..3 {
+                        let (x, yy, w, h) = self.rect(r, c, bsize, plane);
+                        let mut buf = std::mem::take(&mut self.saved[depth][plane]);
+                        save_region(&self.recon.planes[plane], x, yy, w, h, &mut buf);
+                        self.saved[depth][plane] = buf;
+                    }
                 }
                 if all_zero {
                     break;
                 }
             }
         }
-        let keep = |out: &mut IntraSubtree, cost: u64, leaf: TreeLeafPlan| {
+        let keep = |this: &mut Self, out: &mut IntraSubtree, cost: u64, leaf: TreeLeafPlan| {
+            for plane in 0..3 {
+                let (x, y, w, h) = this.rect(r, c, bsize, plane);
+                let buf = std::mem::take(&mut this.saved[depth][plane]);
+                restore_region(&mut this.recon.planes[plane], x, y, w, h, &buf);
+                this.saved[depth][plane] = buf;
+            }
+            for i in 0..n8 {
+                for j in 0..n8 {
+                    this.modes[((r + i) * this.mi_cols + c + j) as usize] = leaf.y_mode;
+                }
+            }
             out.cost = cost;
             out.partitions.push(((r, c, bsize), PARTITION_NONE));
             out.leaves.push(((r, c), leaf));
@@ -1606,7 +1944,7 @@ impl IntraRdPlanner<'_> {
         if let Some((cost, all_zero, leaf)) = whole
             && (bsize == B8 || all_zero)
         {
-            keep(&mut out, cost, leaf);
+            keep(self, &mut out, cost, leaf);
             return out;
         }
 
@@ -1624,7 +1962,7 @@ impl IntraRdPlanner<'_> {
         }
         match whole {
             Some((cost, _, leaf)) if cost <= split.cost => {
-                keep(&mut out, cost, leaf);
+                keep(self, &mut out, cost, leaf);
                 out
             }
             _ => split,
@@ -2098,9 +2436,7 @@ pub(crate) fn encode_keyframe_lossy_tree_elect_skip_ctx(
     let quant = hdr.quantization;
     let bd8 = hdr.color_config.bit_depth;
     // Round-458 coefficient election against the loaded bank.
-    let rdoq_model = entropy
-        .filter(|e| e.rdoq)
-        .map(|e| crate::rdoq::RdoqModel::new(&e.base.coef_probs, bit_depth));
+    let rdoq_model = entropy.and_then(|e| e.rdoq_model(bit_depth));
     let kf_tile_cols_log2 = u32::from(hdr.tile_info.tile_cols_log2);
 
     // Pass 1 — the identical decoder-mirror encode, caching every
@@ -2155,7 +2491,12 @@ pub(crate) fn encode_keyframe_lossy_tree_elect_skip_ctx(
                 let ac_q = get_ac_quant(plane, &seg, &quant, usize::from(lp.segment_id), bd8);
                 crate::fwd_transform::forward_transform_2d(&mut block, tx_sz + 2, tx_type);
                 let orig = rdoq_model.as_ref().map(|_| block.clone());
-                crate::fwd_transform::quantize_block_tx(&mut block, dc_q, ac_q, tx_sz, bit_depth);
+                match rdoq_model.as_ref() {
+                    Some(model) => model.quantize(&mut block, dc_q, ac_q, tx_sz),
+                    None => crate::fwd_transform::quantize_block_tx(
+                        &mut block, dc_q, ac_q, tx_sz, bit_depth,
+                    ),
+                }
                 if let (Some(model), Some(orig)) = (rdoq_model.as_ref(), orig.as_deref()) {
                     crate::rdoq::rdoq_block(
                         model,
@@ -3807,7 +4148,14 @@ fn plan_inter_partitions_with(
         }
         if merge {
             partitions.insert((r, c, bsize), PARTITION_NONE);
-            hints.insert((r, c), field[(r * mi_cols + c) as usize]);
+            // Every cell carries the leaf's vector, so a block planned
+            // at another size or position inside it still starts its
+            // search from this one.
+            for i in 0..num8x8 {
+                for j in 0..num8x8 {
+                    hints.insert((r + i, c + j), field[(r * mi_cols + c) as usize]);
+                }
+            }
             return;
         }
         partitions.insert((r, c, bsize), PARTITION_SPLIT);
@@ -4187,9 +4535,12 @@ fn select_inter_leaf_tx_rd(
                             crate::fwd_transform::forward_dct_2d(&mut block, tx_sz + 2);
                         }
                         let orig = (rdoq.is_some() || rd.is_some()).then(|| block.clone());
-                        crate::fwd_transform::quantize_block_tx(
-                            &mut block, dc_q, ac_q, tx_sz, bit_depth,
-                        );
+                        match rdoq {
+                            Some(model) => model.quantize(&mut block, dc_q, ac_q, tx_sz),
+                            None => crate::fwd_transform::quantize_block_tx(
+                                &mut block, dc_q, ac_q, tx_sz, bit_depth,
+                            ),
+                        }
                         if let (Some(model), Some(orig)) = (rdoq, orig.as_deref()) {
                             crate::rdoq::rdoq_block(
                                 model,
@@ -4208,7 +4559,16 @@ fn select_inter_leaf_tx_rd(
                         let nonzero = block.iter().filter(|&&v| v != 0).count() as u64;
                         all_zero &= nonzero == 0;
                         if let (true, Some(orig)) = (rd.is_some(), orig.as_deref()) {
-                            let b = crate::rdoq::block_rd(orig, &block, plane, tx_sz, dc_q, ac_q);
+                            let b = crate::rdoq::block_rd(
+                                orig,
+                                &block,
+                                plane,
+                                tx_sz,
+                                dc_q,
+                                ac_q,
+                                rdoq.filter(|_| std::env::var_os("VP9_NORATE").is_none())
+                                    .map(|m| (m, true, DCT_DCT)),
+                            );
                             cost += b.coded + b.rate;
                             uncoded += b.zeroed;
                         } else {
@@ -4839,6 +5199,19 @@ pub(crate) struct EncTuning {
     /// §6.2.13 `tile_cols_log2`; `None` chooses by width
     /// ([`auto_tile_cols_log2`]).
     pub tile_cols_log2: Option<u8>,
+    /// Rate-distortion partition search of inter frames ([`RdTree`]):
+    /// how many levels below a block of the motion-based plan are
+    /// also tried; `None` codes the motion-based plan as it is.
+    pub rd_depth: Option<u32>,
+    /// Motion candidates of a block given the full rate-distortion
+    /// evaluation (1 = the best by prediction error only).
+    pub rd_modes: usize,
+    /// The partition search also tries a node the motion-based plan
+    /// split into four whole quadrants as one block.
+    pub rd_merge: bool,
+    /// Intra modes of a keyframe block given the full rate-distortion
+    /// evaluation, of the ten ranked by prediction error.
+    pub intra_modes: usize,
 }
 
 /// The §6.2.13 `tile_cols_log2` bounds for a frame `width` pixels
@@ -4921,6 +5294,10 @@ impl EncTuning {
         intra_rd: false,
         threads: 1,
         tile_cols_log2: Some(0),
+        rd_depth: None,
+        rd_modes: 1,
+        rd_merge: false,
+        intra_modes: 1,
     };
 
     /// The keyframe `base_q_idx` for inter frames coded at `q`.
@@ -4944,6 +5321,10 @@ impl EncTuning {
             intra_rd: true,
             threads: 1,
             tile_cols_log2: None,
+            rd_depth: Some(3),
+            rd_modes: 1,
+            rd_merge: false,
+            intra_modes: 2,
         };
         match effort {
             0 => Self {
@@ -4951,12 +5332,17 @@ impl EncTuning {
                 tx_search: TxSearch::TwoLargest,
                 sub8x8: false,
                 interp_election: false,
+                rd_depth: None,
+                intra_modes: 1,
                 ..base
             },
             1 => base,
             _ => Self {
                 lf: LfSearch::LevelAndDeltas,
                 tx_search: TxSearch::All,
+                rd_modes: 3,
+                rd_merge: true,
+                intra_modes: 4,
                 ..base
             },
         }
@@ -4994,6 +5380,23 @@ pub(crate) struct EntropyOpts<'a> {
     /// the updated assembly replaces it only when its coded length is
     /// strictly smaller (the symbols are identical either way).
     pub forward_updates: bool,
+    /// The coefficient election runs with the multiplier and rounding
+    /// of the rate-distortion search ([`crate::rdoq::RdoqModel::tuned`]).
+    pub tuned: bool,
+}
+
+impl EntropyOpts<'_> {
+    /// The coefficient rate model of a frame coded under these options
+    /// (`None` keeps the plain scalar quantiser).
+    fn rdoq_model(&self, bit_depth: u32) -> Option<crate::rdoq::RdoqModel> {
+        self.rdoq.then(|| {
+            if self.tuned {
+                crate::rdoq::RdoqModel::tuned(&self.base.coef_probs, bit_depth)
+            } else {
+                crate::rdoq::RdoqModel::new(&self.base.coef_probs, bit_depth)
+            }
+        })
+    }
 }
 
 /// One coded frame plus the state the encoder-side §6.1.2 mirror
@@ -5162,10 +5565,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
     let use_prev = prev_src.is_some();
     // Round-458 coefficient election: the rate model of the bank this
     // frame codes under (None keeps the plain scalar quantiser).
-    let rdoq_model = opts
-        .entropy
-        .filter(|e| e.rdoq)
-        .map(|e| crate::rdoq::RdoqModel::new(&e.base.coef_probs, bit_depth));
+    let rdoq_model = opts.entropy.and_then(|e| e.rdoq_model(bit_depth));
 
     // A frame already encoded once: rewrite its stored decisions under
     // this header (only §6.2.8 fields may differ — nothing a decision
@@ -5315,6 +5715,12 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
             RefCell::new(std::collections::HashMap::new());
         let scratch = RefCell::new(Plane::new((mi_cols * 8) as usize, (mi_rows * 8) as usize));
         let scratch3 = RefCell::new(ReconState::new(mi_cols, mi_rows, ssx, ssy, bit_depth).planes);
+        // The cost of the leaf the planner returned last (rate-distortion
+        // search only).
+        let last_cost: std::cell::Cell<Option<u64>> = std::cell::Cell::new(None);
+        let want_cost = pattern && seg_election.is_none() && tuning.rd_depth.is_some();
+        let rd_bit =
+            crate::rdoq::mode_lambda(get_ac_quant(0, &seg, &quant, 0, hdr.color_config.bit_depth));
 
         let mut planner: Box<InterTreePlanner<'_>> =
             Box::new(|r: u32, c: u32, subsize: u8, state| -> InterTreeLeaf {
@@ -5584,6 +5990,10 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                 // (cheaper-to-code) candidate.
                 let mut choice: ([i32; 2], u8, [[i32; 2]; 2]) =
                     ([LAST_FRAME, NONE_REF_FRAME], ZEROMV, [[0, 0], [0, 0]]);
+                // Every candidate with its score, for the rate-distortion
+                // comparison of the best few.
+                type Cand = ([i32; 2], u8, [[i32; 2]; 2]);
+                let mut cands: Vec<(u64, Cand)> = Vec::new();
                 {
                     let (l_zero, l_new) = eval_ref(LAST_FRAME, reference, grid_last.as_ref());
                     // Static-content segment: a leaf whose co-located LAST
@@ -5670,6 +6080,15 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                         };
                     }
                     let mut best_score = l_zero;
+                    cands.push((l_zero, choice));
+                    if let Some((mv, sad)) = l_new
+                        && search_range > 0
+                    {
+                        cands.push((
+                            sad + new_margin,
+                            ([LAST_FRAME, NONE_REF_FRAME], NEWMV, [mv, [0, 0]]),
+                        ));
+                    }
                     if let Some((mv, sad)) = l_new
                         && search_range > 0
                         && sad + new_margin < best_score
@@ -5684,6 +6103,26 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                             gplanes,
                             grid_golden.as_ref(),
                         );
+                        cands.push((
+                            g_zero,
+                            (
+                                [crate::mode_info::GOLDEN_FRAME, NONE_REF_FRAME],
+                                ZEROMV,
+                                [[0, 0], [0, 0]],
+                            ),
+                        ));
+                        if let Some((mv, sad)) = g_new
+                            && search_range > 0
+                        {
+                            cands.push((
+                                sad + new_margin,
+                                (
+                                    [crate::mode_info::GOLDEN_FRAME, NONE_REF_FRAME],
+                                    NEWMV,
+                                    [mv, [0, 0]],
+                                ),
+                            ));
+                        }
                         if g_zero < best_score {
                             best_score = g_zero;
                             choice = (
@@ -5711,6 +6150,26 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                     if let Some(aplanes) = altref {
                         let (a_zero, a_new) =
                             eval_ref(crate::mode_info::ALTREF_FRAME, aplanes, grid_alt.as_ref());
+                        cands.push((
+                            a_zero,
+                            (
+                                [crate::mode_info::ALTREF_FRAME, NONE_REF_FRAME],
+                                ZEROMV,
+                                [[0, 0], [0, 0]],
+                            ),
+                        ));
+                        if let Some((mv, sad)) = a_new
+                            && search_range > 0
+                        {
+                            cands.push((
+                                sad + new_margin,
+                                (
+                                    [crate::mode_info::ALTREF_FRAME, NONE_REF_FRAME],
+                                    NEWMV,
+                                    [mv, [0, 0]],
+                                ),
+                            ));
+                        }
                         if a_zero < best_score {
                             best_score = a_zero;
                             choice = (
@@ -5766,6 +6225,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                         let cz = comp_sad(zero_pair);
                         // The comp-mode + second-ref syntax is a few bits;
                         // a token margin keeps ties on the single path.
+                        cands.push((cz + 8, (comp_pair, ZEROMV, zero_pair)));
                         if cz + 8 < best_score {
                             best_score = cz + 8;
                             choice = (comp_pair, ZEROMV, zero_pair);
@@ -5831,187 +6291,91 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                             }
                             let pair = [l_mv, a_mv];
                             let cn = comp_sad(pair);
+                            cands.push((cn + 2 * NEWMV_SAD_MARGIN, (comp_pair, NEWMV, pair)));
                             if cn + 2 * NEWMV_SAD_MARGIN < best_score {
                                 choice = (comp_pair, NEWMV, pair);
                             }
                         }
                     }
                 }
-                let is_compound = choice.0[1] > crate::mode_info::INTRA_FRAME;
-                // §6.4.16 mode mapping: a NEWMV whose vector(s) equal a §6.5
-                // predictor codes the predictor-referencing mode instead —
-                // NEARESTMV / NEARMV carry **no** §6.4.20 mv-diff bits (the
-                // decoder recovers the MV from the same shared `find_mv_refs`
-                // / `find_best_ref_mvs` scan the writer verifies against).
-                if choice.1 == NEWMV {
-                    let geom = MvRefGeometry {
-                        mi_row: r as i32,
-                        mi_col: c as i32,
-                        mi_rows: mi_rows as i32,
-                        mi_cols: mi_cols as i32,
-                        mi_size: subsize as usize,
-                        mi_col_start: tile_cs as i32,
-                        mi_col_end: tile_ce as i32,
-                    };
-                    let src = FrameStateMvSource::new(state, prev_src);
-                    let lists = 1 + usize::from(is_compound);
-                    let mut nearest_all = true;
-                    let mut near_all = true;
-                    for j in 0..lists {
-                        let mv_refs =
-                            geom.find_mv_refs(&src, choice.0[j], -1, &sign_bias, use_prev);
-                        let best = geom
-                            .find_best_ref_mvs(mv_refs.ref_list_mv, hdr.allow_high_precision_mv);
-                        nearest_all &= choice.2[j] == best[0];
-                        near_all &= choice.2[j] == best[1];
-                    }
-                    if nearest_all {
-                        choice.1 = NEARESTMV;
-                    } else if near_all {
-                        choice.1 = NEARMV;
-                    }
-                }
-                let ref_planes: &[(&[i32], usize); 3] = match choice.0[0] {
-                    LAST_FRAME => reference,
-                    crate::mode_info::GOLDEN_FRAME => {
-                        golden.expect("GOLDEN elected only when present")
-                    }
-                    _ => alt_planes.expect("ALTREF elected only when present"),
-                };
-                let second_planes: Option<&[(&[i32], usize); 3]> = if is_compound {
-                    Some(alt_planes.expect("compound requires altref planes"))
-                } else {
-                    None
-                };
-
-                // §6.4.16 switchable interpolation filter election (round
-                // 455): under a SWITCHABLE frame filter a leaf with non-zero
-                // motion predicts under all three §8.5.2.4 kernels and keeps
-                // the least full-leaf SSE (ties → EIGHTTAP); zero motion is
-                // kernel-invariant (phase 0 is the identity) and codes
-                // EIGHTTAP.
-                let filt = elect_leaf_interp_filter(
-                    hdr,
-                    targets,
-                    &mut scratch3.borrow_mut(),
-                    ref_planes,
-                    second_planes,
-                    ref_w,
-                    ref_h,
-                    r,
-                    c,
-                    subsize,
-                    choice.2,
-                    is_compound,
-                    mi_cols,
-                    mi_rows,
-                    ssx,
-                    ssy,
-                    bit_depth,
-                );
-
-                let mut work = work.borrow_mut();
-                predict_inter_leaf2(
-                    &mut work.planes,
-                    ref_planes,
-                    second_planes,
-                    ref_w,
-                    ref_h,
-                    r,
-                    c,
-                    subsize,
-                    choice.2,
-                    mi_cols,
-                    mi_rows,
-                    ssx,
-                    ssy,
-                    bit_depth,
-                    filt,
-                );
-
-                // Per-leaf transform-size election + skip election, then the
-                // decoder-mirror reconstruction replay for non-skip leaves.
-                let (tx, blocks, all_zero, cheaper_uncoded) = select_inter_leaf_tx_rd(
-                    targets,
-                    &work.planes,
-                    r,
-                    c,
-                    subsize,
-                    mi_cols,
-                    mi_rows,
-                    ssx,
-                    ssy,
-                    bit_depth,
-                    &seg,
-                    &quant,
-                    usize::from(leaf_seg),
-                    rdoq_model.as_ref(),
-                    pattern.then_some(tuning.tx_search),
-                );
-                let mut skip = all_zero || cheaper_uncoded;
-                let bd8 = hdr.color_config.bit_depth;
-                if !skip {
-                    // Prediction-vs-target SSE before coding: the distortion
-                    // of electing `skip`.
-                    let sse_skip = leaf_sse(
-                        targets,
-                        &work.planes,
-                        r,
-                        c,
-                        subsize,
-                        mi_cols,
-                        mi_rows,
-                        ssx,
-                        ssy,
-                    );
-                    {
-                        let mut cache = token_cache.borrow_mut();
-                        for (plane, sx, sy, tx_sz, block) in blocks {
-                            let dc_q =
-                                get_dc_quant(plane, &seg, &quant, usize::from(leaf_seg), bd8);
-                            let ac_q =
-                                get_ac_quant(plane, &seg, &quant, usize::from(leaf_seg), bd8);
-                            reconstruct_block(
-                                &mut work.planes[plane],
-                                sx as usize,
-                                sy as usize,
-                                tx_sz,
-                                &block,
-                                dc_q,
-                                ac_q,
-                                DCT_DCT,
-                                false,
-                                bit_depth,
-                            );
-                            cache.insert((plane, sx, sy), block);
+                let mut finish =
+                    |mut choice: Cand| -> (InterTreeLeaf, u64, Vec<(usize, u32, u32)>) {
+                        let is_compound = choice.0[1] > crate::mode_info::INTRA_FRAME;
+                        // §6.4.16 mode mapping: a NEWMV whose vector(s) equal a §6.5
+                        // predictor codes the predictor-referencing mode instead —
+                        // NEARESTMV / NEARMV carry **no** §6.4.20 mv-diff bits (the
+                        // decoder recovers the MV from the same shared `find_mv_refs`
+                        // / `find_best_ref_mvs` scan the writer verifies against).
+                        if choice.1 == NEWMV {
+                            let geom = MvRefGeometry {
+                                mi_row: r as i32,
+                                mi_col: c as i32,
+                                mi_rows: mi_rows as i32,
+                                mi_cols: mi_cols as i32,
+                                mi_size: subsize as usize,
+                                mi_col_start: tile_cs as i32,
+                                mi_col_end: tile_ce as i32,
+                            };
+                            let src = FrameStateMvSource::new(state, prev_src);
+                            let lists = 1 + usize::from(is_compound);
+                            let mut nearest_all = true;
+                            let mut near_all = true;
+                            for j in 0..lists {
+                                let mv_refs =
+                                    geom.find_mv_refs(&src, choice.0[j], -1, &sign_bias, use_prev);
+                                let best = geom.find_best_ref_mvs(
+                                    mv_refs.ref_list_mv,
+                                    hdr.allow_high_precision_mv,
+                                );
+                                nearest_all &= choice.2[j] == best[0];
+                                near_all &= choice.2[j] == best[1];
+                            }
+                            if nearest_all {
+                                choice.1 = NEARESTMV;
+                            } else if near_all {
+                                choice.1 = NEARMV;
+                            }
                         }
-                    }
-                    // Skip-if-no-gain guard: coding the residual must
-                    // *strictly* reduce the leaf's SSE, else the bytes are
-                    // pure waste — and, chain-wise, a block whose coded
-                    // reconstruction is no closer than its prediction would
-                    // re-code equivalent noise every frame (the quantized
-                    // fixed point is never reached). Electing skip instead
-                    // makes the static-content chain monotone: a leaf's
-                    // reconstruction only ever changes when it strictly
-                    // improves.
-                    let sse_coded = leaf_sse(
-                        targets,
-                        &work.planes,
-                        r,
-                        c,
-                        subsize,
-                        mi_cols,
-                        mi_rows,
-                        ssx,
-                        ssy,
-                    );
-                    if sse_coded >= sse_skip {
-                        // Revert: restore the pure §8.5.2 prediction (the
-                        // reconstruction overwrote it) and drop the tokens.
-                        token_cache.borrow_mut().retain(|&(p, sx, sy), _| {
-                            !leaf_contains(r, c, subsize, ssx, ssy, p, sx, sy)
-                        });
+                        let ref_planes: &[(&[i32], usize); 3] = match choice.0[0] {
+                            LAST_FRAME => reference,
+                            crate::mode_info::GOLDEN_FRAME => {
+                                golden.expect("GOLDEN elected only when present")
+                            }
+                            _ => alt_planes.expect("ALTREF elected only when present"),
+                        };
+                        let second_planes: Option<&[(&[i32], usize); 3]> = if is_compound {
+                            Some(alt_planes.expect("compound requires altref planes"))
+                        } else {
+                            None
+                        };
+
+                        // §6.4.16 switchable interpolation filter election (round
+                        // 455): under a SWITCHABLE frame filter a leaf with non-zero
+                        // motion predicts under all three §8.5.2.4 kernels and keeps
+                        // the least full-leaf SSE (ties → EIGHTTAP); zero motion is
+                        // kernel-invariant (phase 0 is the identity) and codes
+                        // EIGHTTAP.
+                        let filt = elect_leaf_interp_filter(
+                            hdr,
+                            targets,
+                            &mut scratch3.borrow_mut(),
+                            ref_planes,
+                            second_planes,
+                            ref_w,
+                            ref_h,
+                            r,
+                            c,
+                            subsize,
+                            choice.2,
+                            is_compound,
+                            mi_cols,
+                            mi_rows,
+                            ssx,
+                            ssy,
+                            bit_depth,
+                        );
+
+                        let mut work = work.borrow_mut();
                         predict_inter_leaf2(
                             &mut work.planes,
                             ref_planes,
@@ -6029,29 +6393,241 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                             bit_depth,
                             filt,
                         );
-                        skip = true;
+
+                        // Per-leaf transform-size election + skip election, then the
+                        // decoder-mirror reconstruction replay for non-skip leaves.
+                        let (tx, blocks, all_zero, cheaper_uncoded) = select_inter_leaf_tx_rd(
+                            targets,
+                            &work.planes,
+                            r,
+                            c,
+                            subsize,
+                            mi_cols,
+                            mi_rows,
+                            ssx,
+                            ssy,
+                            bit_depth,
+                            &seg,
+                            &quant,
+                            usize::from(leaf_seg),
+                            rdoq_model.as_ref(),
+                            pattern.then_some(tuning.tx_search),
+                        );
+                        let mut skip = all_zero || cheaper_uncoded;
+                        let mut keys: Vec<(usize, u32, u32)> = Vec::new();
+                        let mut token_rate = 0u64;
+                        let mut sse_final: Option<u64> = None;
+                        let bd8 = hdr.color_config.bit_depth;
+                        if !skip {
+                            // Prediction-vs-target SSE before coding: the distortion
+                            // of electing `skip`.
+                            let sse_skip = leaf_sse(
+                                targets,
+                                &work.planes,
+                                r,
+                                c,
+                                subsize,
+                                mi_cols,
+                                mi_rows,
+                                ssx,
+                                ssy,
+                            );
+                            {
+                                let mut cache = token_cache.borrow_mut();
+                                for (plane, sx, sy, tx_sz, block) in blocks {
+                                    let dc_q = get_dc_quant(
+                                        plane,
+                                        &seg,
+                                        &quant,
+                                        usize::from(leaf_seg),
+                                        bd8,
+                                    );
+                                    let ac_q = get_ac_quant(
+                                        plane,
+                                        &seg,
+                                        &quant,
+                                        usize::from(leaf_seg),
+                                        bd8,
+                                    );
+                                    reconstruct_block(
+                                        &mut work.planes[plane],
+                                        sx as usize,
+                                        sy as usize,
+                                        tx_sz,
+                                        &block,
+                                        dc_q,
+                                        ac_q,
+                                        DCT_DCT,
+                                        false,
+                                        bit_depth,
+                                    );
+                                    if let Some(model) = rdoq_model.as_ref() {
+                                        token_rate += model
+                                            .block_rate(&block, plane, tx_sz, DCT_DCT, true, 1);
+                                    }
+                                    keys.push((plane, sx, sy));
+                                    cache.insert((plane, sx, sy), block);
+                                }
+                            }
+                            // Skip-if-no-gain guard: coding the residual must
+                            // *strictly* reduce the leaf's SSE, else the bytes are
+                            // pure waste — and, chain-wise, a block whose coded
+                            // reconstruction is no closer than its prediction would
+                            // re-code equivalent noise every frame (the quantized
+                            // fixed point is never reached). Electing skip instead
+                            // makes the static-content chain monotone: a leaf's
+                            // reconstruction only ever changes when it strictly
+                            // improves.
+                            let sse_coded = leaf_sse(
+                                targets,
+                                &work.planes,
+                                r,
+                                c,
+                                subsize,
+                                mi_cols,
+                                mi_rows,
+                                ssx,
+                                ssy,
+                            );
+                            sse_final = Some(sse_coded.min(sse_skip));
+                            if sse_coded >= sse_skip {
+                                // Revert: restore the pure §8.5.2 prediction (the
+                                // reconstruction overwrote it) and drop the tokens.
+                                {
+                                    let mut cache = token_cache.borrow_mut();
+                                    for key in keys.drain(..) {
+                                        cache.remove(&key);
+                                    }
+                                }
+                                token_rate = 0;
+                                predict_inter_leaf2(
+                                    &mut work.planes,
+                                    ref_planes,
+                                    second_planes,
+                                    ref_w,
+                                    ref_h,
+                                    r,
+                                    c,
+                                    subsize,
+                                    choice.2,
+                                    mi_cols,
+                                    mi_rows,
+                                    ssx,
+                                    ssy,
+                                    bit_depth,
+                                    filt,
+                                );
+                                skip = true;
+                            }
+                        }
+                        // Skip blocks reconstruct from prediction alone — the work
+                        // planes already hold it. §6.4.10: a skip block never codes
+                        // tx bits, so it carries the inferred size (== max_tx under
+                        // TX_MODE_SELECT).
+                        if let Some(se) = seg_election {
+                            se.record(r, c, subsize, leaf_seg, mi_cols, mi_rows);
+                        } else {
+                            leaf_seg = 0;
+                        }
+                        let leaf = InterTreeLeaf {
+                            mi_size: subsize,
+                            tx_size: if skip { max_tx } else { tx },
+                            y_mode: choice.1,
+                            interp_filter: filt,
+                            ref_frame: choice.0,
+                            mv: choice.2,
+                            skip,
+                            segment_id: leaf_seg,
+                            sub: None,
+                        };
+                        let cost = if want_cost {
+                            let sse = sse_final.unwrap_or_else(|| {
+                                leaf_sse(
+                                    targets,
+                                    &work.planes,
+                                    r,
+                                    c,
+                                    subsize,
+                                    mi_cols,
+                                    mi_rows,
+                                    ssx,
+                                    ssy,
+                                )
+                            });
+                            let switchable =
+                                hdr.interpolation_filter == crate::mode_info::SWITCHABLE;
+                            sse * 256
+                                + rd_bit * (token_rate + inter_leaf_bits(&leaf, switchable)) / 256
+                        } else {
+                            0
+                        };
+                        (leaf, cost, keys)
+                    };
+
+                // The candidates given the full evaluation: the best by
+                // score, then the runners-up that differ from it.
+                let mut ordered: Vec<Cand> = vec![choice];
+                if want_cost && seg_election.is_none() && tuning.rd_modes > 1 {
+                    cands.sort_by_key(|c| c.0);
+                    for (_, cand) in &cands {
+                        if ordered.len() >= tuning.rd_modes {
+                            break;
+                        }
+                        if !ordered.iter().any(|o| o.0 == cand.0 && o.2 == cand.2) {
+                            ordered.push(*cand);
+                        }
                     }
                 }
-                // Skip blocks reconstruct from prediction alone — the work
-                // planes already hold it. §6.4.10: a skip block never codes
-                // tx bits, so it carries the inferred size (== max_tx under
-                // TX_MODE_SELECT).
-                if let Some(se) = seg_election {
-                    se.record(r, c, subsize, leaf_seg, mi_cols, mi_rows);
-                } else {
-                    leaf_seg = 0;
+                if ordered.len() == 1 {
+                    let (leaf, cost, _) = finish(choice);
+                    last_cost.set(Some(cost));
+                    return leaf;
                 }
-                InterTreeLeaf {
-                    mi_size: subsize,
-                    tx_size: if skip { max_tx } else { tx },
-                    y_mode: choice.1,
-                    interp_filter: filt,
-                    ref_frame: choice.0,
-                    mv: choice.2,
-                    skip,
-                    segment_id: leaf_seg,
-                    sub: None,
+                let rect = |plane: usize| {
+                    let (sx, sy) = (usize::from(plane > 0 && ssx), usize::from(plane > 0 && ssy));
+                    (
+                        (c as usize * 8) >> sx,
+                        (r as usize * 8) >> sy,
+                        (num8x8 as usize * 8) >> sx,
+                        (num8x8 as usize * 8) >> sy,
+                    )
+                };
+                type KeptTokens = Vec<((usize, u32, u32), Vec<i64>)>;
+                type Kept = (InterTreeLeaf, u64, KeptTokens, [Vec<u16>; 3]);
+                let mut best: Option<Kept> = None;
+                for cand in ordered {
+                    let (leaf, cost, keys) = finish(cand);
+                    let mut cache = token_cache.borrow_mut();
+                    if best.as_ref().is_none_or(|b| cost < b.1) {
+                        let toks = keys
+                            .into_iter()
+                            .filter_map(|k| cache.remove(&k).map(|t| (k, t)))
+                            .collect();
+                        let mut planes: [Vec<u16>; 3] =
+                            best.take().map(|b| b.3).unwrap_or_default();
+                        let w = work.borrow();
+                        for (plane, buf) in planes.iter_mut().enumerate() {
+                            let (x, y, ww, h) = rect(plane);
+                            save_region(&w.planes[plane], x, y, ww, h, buf);
+                        }
+                        best = Some((leaf, cost, toks, planes));
+                    } else {
+                        for k in keys {
+                            cache.remove(&k);
+                        }
+                    }
                 }
+                let (leaf, cost, toks, planes) = best.expect("at least one candidate");
+                {
+                    let mut w = work.borrow_mut();
+                    for (plane, buf) in planes.iter().enumerate() {
+                        let (x, y, ww, h) = rect(plane);
+                        restore_region(&mut w.planes[plane], x, y, ww, h, buf);
+                    }
+                }
+                token_cache.borrow_mut().extend(toks);
+                last_cost.set(Some(cost));
+                leaf
             });
 
         // Drive the planner once over the frame, keeping every leaf
@@ -6108,6 +6684,60 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
             prev_frame_mvs_absent: !hdr.error_resilient_mode && prev_frame_mvs.is_none(),
             prev_frame_mvs: prev_frame_mvs.cloned(),
         };
+        if let (true, Some(model)) = (
+            pattern && seg_election.is_none() && tuning.rd_depth.is_some(),
+            rdoq_model.as_ref(),
+        ) {
+            drop(cached_planner);
+            drop(coeffs);
+            let (cs, ce) = tile.unwrap_or((0, mi_cols));
+            let mut tree = RdTree {
+                planner: &mut *planner,
+                work: &work,
+                token_cache: &token_cache,
+                last_cost: &last_cost,
+                targets,
+                prior: &partitions,
+                sub_hints: &sub_hints,
+                model,
+                state: crate::decode_block::Vp9FrameState::new(mi_rows, mi_cols),
+                mi_rows,
+                mi_cols,
+                ssx,
+                ssy,
+                switchable: hdr.interpolation_filter == crate::mode_info::SWITCHABLE,
+                bit: crate::rdoq::mode_lambda(get_ac_quant(
+                    0,
+                    &seg,
+                    &quant,
+                    0,
+                    hdr.color_config.bit_depth,
+                )),
+                depth: tuning.rd_depth.unwrap_or(0),
+                merge: tuning.rd_merge,
+                saved: Default::default(),
+            };
+            let mut leaves = std::collections::HashMap::new();
+            let mut tokens = std::collections::HashMap::new();
+            let mut parts = std::collections::HashMap::new();
+            for r in (0..mi_rows).step_by(8) {
+                for c in (cs..ce).step_by(8) {
+                    let sub = tree.node(r, c, crate::residual::BLOCK_64X64, None);
+                    leaves.extend(sub.leaves);
+                    tokens.extend(sub.tokens);
+                    parts.extend(sub.partitions);
+                }
+            }
+            drop(tree);
+            drop(planner);
+            return Ok(InterPass {
+                leaves,
+                tokens,
+                recon: work.into_inner(),
+                first: None,
+                partitions: Some(parts),
+            });
+        }
         let first = crate::frame_writer::assemble_inter_frame_tree_ctx(
             hdr,
             &pass_plan,
@@ -6122,7 +6752,8 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
             leaves: leaf_cache.into_inner(),
             tokens: token_cache.into_inner(),
             recon: work.into_inner(),
-            first,
+            first: Some(first),
+            partitions: None,
         })
     };
 
@@ -6136,6 +6767,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
     };
     let tile_cols = 1usize << tile_cols_log2;
     let workers = tuning.threads.min(tile_cols);
+    let mut rd_partitions: Option<InterPartitionMap> = None;
     let (leaves, tokens, recon, mut first) = if workers > 1 && seg_election.is_none() {
         // One pass per tile column, `workers` at a time.
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -6181,6 +6813,11 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
             let ce = crate::partition::get_tile_offset(t as u32 + 1, mi_cols, tile_cols_log2);
             leaves.extend(pass.leaves);
             tokens.extend(pass.tokens);
+            if let Some(parts) = pass.partitions {
+                rd_partitions
+                    .get_or_insert_with(std::collections::HashMap::new)
+                    .extend(parts);
+            }
             for (plane, dst) in recon.planes.iter_mut().enumerate() {
                 let shift = u32::from(plane > 0 && ssx);
                 dst.copy_cols_from(
@@ -6193,8 +6830,10 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
         (leaves, tokens, recon, None)
     } else {
         let pass = run_pass(None, seg_election, &driver)?;
-        (pass.leaves, pass.tokens, pass.recon, Some(pass.first))
+        rd_partitions = pass.partitions;
+        (pass.leaves, pass.tokens, pass.recon, pass.first)
     };
+    let partitions = rd_partitions.unwrap_or(partitions);
 
     // Assemble from the kept decisions: against the loaded bank (the
     // whole-frame pass already did), then — when forward updates are
@@ -6263,11 +6902,384 @@ struct InterPass {
     recon: ReconState,
     /// The driving assembly's output (the frame against the loaded
     /// bank, when the pass covered the whole frame).
-    first: (
+    first: Option<(
         Vec<u8>,
         crate::decode_block::Vp9FrameState,
         Box<crate::prob_adapt::FrameCounts>,
-    ),
+    )>,
+    /// The partition tree, when the pass decided it itself
+    /// ([`RdTree`]) rather than following the plan it was given.
+    partitions: Option<InterPartitionMap>,
+}
+
+/// Quantised levels per transform block, keyed `(plane, x, y)`.
+type TokenCache = std::collections::HashMap<(usize, u32, u32), Vec<i64>>;
+
+/// A decided subtree of the rate-distortion partition search of an
+/// inter frame.
+#[derive(Default)]
+struct RdSubtree {
+    cost: u64,
+    partitions: Vec<((u32, u32, u8), u8)>,
+    leaves: Vec<((u32, u32), crate::frame_writer::InterTreeLeaf)>,
+    tokens: Vec<((usize, u32, u32), Vec<i64>)>,
+}
+
+/// Estimated syntax bits (`1/256` bit) of an inter leaf's mode
+/// information: skip flag, reference, mode, vector differences,
+/// interpolation kernel and transform size.
+fn inter_leaf_bits(leaf: &crate::frame_writer::InterTreeLeaf, switchable: bool) -> u64 {
+    use crate::mode_info::{LAST_FRAME, NEARESTMV, NEARMV, NEWMV, ZEROMV};
+    let mut bits = 256u64; // skip flag + is_inter
+    let compound = leaf.ref_frame[1] > crate::mode_info::INTRA_FRAME;
+    bits += if compound {
+        3 * 256
+    } else if leaf.ref_frame[0] == LAST_FRAME {
+        128
+    } else {
+        2 * 256 + 128
+    };
+    let mv_bits = |mv: [i32; 2]| -> u64 {
+        256 * (u64::from(crate::motion_search::mvd_component_bits(mv[0]))
+            + u64::from(crate::motion_search::mvd_component_bits(mv[1])))
+    };
+    let lists = 1 + usize::from(compound);
+    let mode_bits = |mode: u8| -> u64 {
+        match mode {
+            ZEROMV => 256 + 128,
+            NEARESTMV => 256,
+            NEARMV => 2 * 256 + 128,
+            _ => 3 * 256,
+        }
+    };
+    let mut moving = false;
+    if let Some(sub) = leaf.sub.as_ref() {
+        let cells: &[usize] = match leaf.mi_size {
+            crate::residual::BLOCK_4X4 => &[0, 1, 2, 3],
+            crate::residual::BLOCK_4X8 => &[0, 1],
+            _ => &[0, 2],
+        };
+        let mut prev = [0i32; 2];
+        for &b in cells {
+            bits += mode_bits(sub.modes[b]);
+            let mv = sub.mvs[b][0];
+            if sub.modes[b] == NEWMV {
+                // Coded against a predictor the previous cell usually
+                // supplies.
+                bits += mv_bits([mv[0] - prev[0], mv[1] - prev[1]]);
+            }
+            prev = mv;
+            moving |= mv != [0, 0];
+        }
+    } else {
+        bits += mode_bits(leaf.y_mode);
+        for mv in &leaf.mv[..lists] {
+            moving |= *mv != [0, 0];
+        }
+    }
+    if switchable && moving {
+        bits += 256;
+    }
+    if !leaf.skip && leaf.mi_size >= crate::residual::BLOCK_8X8 {
+        let max_tx = crate::residual::MAX_TXSIZE_LOOKUP[leaf.mi_size as usize];
+        bits += 256 * (1 + u64::from(max_tx - leaf.tx_size.min(max_tx))).min(3);
+    }
+    bits
+}
+
+/// The §6.4.4 values a decided inter leaf fans into the per-MI arrays
+/// — what the block writer will store for it — applied to `state`, so
+/// the motion-vector candidate scans of the blocks planned after it
+/// read what the decoder will.
+fn apply_inter_leaf(
+    state: &mut crate::decode_block::Vp9FrameState,
+    r: u32,
+    c: u32,
+    leaf: &crate::frame_writer::InterTreeLeaf,
+) {
+    use crate::residual::{NUM_4X4_BLOCKS_HIGH_LOOKUP, NUM_4X4_BLOCKS_WIDE_LOOKUP};
+    let compound = leaf.ref_frame[1] > crate::mode_info::INTRA_FRAME;
+    let lists = 1 + usize::from(compound);
+    let mut block_mvs = [[(0i16, 0i16); 4]; 2];
+    let mut y_mode = leaf.y_mode;
+    if let Some(sub) = leaf.sub.as_ref() {
+        let w4 = NUM_4X4_BLOCKS_WIDE_LOOKUP[leaf.mi_size as usize] as usize;
+        let h4 = NUM_4X4_BLOCKS_HIGH_LOOKUP[leaf.mi_size as usize] as usize;
+        let mut idy = 0;
+        while idy < 2 {
+            let mut idx = 0;
+            while idx < 2 {
+                let block = idy * 2 + idx;
+                for y2 in 0..h4 {
+                    for x2 in 0..w4 {
+                        let b = (idy + y2) * 2 + idx + x2;
+                        for (rl, slot) in block_mvs.iter_mut().enumerate().take(lists) {
+                            let mv = sub.mvs[block][rl];
+                            slot[b] = (mv[0] as i16, mv[1] as i16);
+                        }
+                    }
+                }
+                y_mode = sub.modes[block];
+                idx += w4;
+            }
+            idy += h4;
+        }
+    } else {
+        for (rl, slot) in block_mvs.iter_mut().enumerate().take(lists) {
+            *slot = [(leaf.mv[rl][0] as i16, leaf.mv[rl][1] as i16); 4];
+        }
+    }
+    let result = crate::decode_block::DecodedBlockResult {
+        skip: leaf.skip,
+        tx_size: leaf.tx_size as u8,
+        y_mode,
+        segment_id: leaf.segment_id,
+        ref_frame: leaf.ref_frame,
+        is_inter: true,
+        eob_total: u32::from(!leaf.skip),
+        interp_filter: leaf.interp_filter,
+        block_mvs,
+        sub_modes: [crate::mode_info::DC_PRED; 4],
+    };
+    crate::decode_block::decode_block_apply(state, r, c, leaf.mi_size, &result);
+}
+
+/// The rate-distortion partition search of one inter frame (or tile
+/// column). Every block it considers is planned by `planner` — the
+/// same closed-loop leaf planner the block writer would drive — and
+/// costed as the squared error of its reconstruction plus `lambda`
+/// times its token and mode bits; a node keeps the cheaper of itself
+/// as one block and its four quadrants. The motion-based plan
+/// (`prior`) says where the search is worth running: a node the prior
+/// split is split, a node the prior kept whole is also tried one level
+/// down unless it already codes no residual.
+struct RdTree<'a, 'p> {
+    planner: &'a mut crate::frame_writer::InterTreePlanner<'p>,
+    work: &'a std::cell::RefCell<ReconState>,
+    token_cache: &'a std::cell::RefCell<TokenCache>,
+    last_cost: &'a std::cell::Cell<Option<u64>>,
+    targets: &'a [Plane; 3],
+    prior: &'a InterPartitionMap,
+    sub_hints: &'a InterSub8x8Hints,
+    model: &'a crate::rdoq::RdoqModel,
+    state: crate::decode_block::Vp9FrameState,
+    mi_rows: u32,
+    mi_cols: u32,
+    ssx: bool,
+    ssy: bool,
+    switchable: bool,
+    /// `lambda` of one bit, in `1/256` squared-error units.
+    bit: u64,
+    /// Levels below a prior leaf the search also tries.
+    depth: u32,
+    /// Whether a node the prior split into four leaves is tried whole.
+    merge: bool,
+    saved: [[Vec<u16>; 3]; 5],
+}
+
+impl RdTree<'_, '_> {
+    const PARTITION_BITS: u64 = 2;
+
+    /// Zero the per-MI arrays of a region: the state of blocks not
+    /// decoded yet.
+    fn clear_state(&mut self, r: u32, c: u32, n8: u32) {
+        let st = &mut self.state;
+        let mc = self.mi_cols as usize;
+        for rr in r..(r + n8).min(self.mi_rows) {
+            for cc in c..(c + n8).min(self.mi_cols) {
+                let i = rr as usize * mc + cc as usize;
+                st.skips[i] = 0;
+                st.tx_sizes[i] = 0;
+                st.mi_sizes[i] = 0;
+                st.y_modes[i] = 0;
+                st.segment_ids[i] = 0;
+                st.interp_filters[i] = 0;
+                st.ref_frames[2 * i..2 * i + 2].fill(0);
+                st.mvs[2 * i..2 * i + 2].fill((0, 0));
+                st.sub_mvs[8 * i..8 * i + 8].fill((0, 0));
+                st.sub_modes[4 * i..4 * i + 4].fill(0);
+            }
+        }
+    }
+
+    fn rect(&self, r: u32, c: u32, n8: u32, plane: usize) -> (usize, usize, usize, usize) {
+        let (sx, sy) = (
+            usize::from(plane > 0 && self.ssx),
+            usize::from(plane > 0 && self.ssy),
+        );
+        (
+            (c as usize * 8) >> sx,
+            (r as usize * 8) >> sy,
+            (n8 as usize * 8) >> sx,
+            (n8 as usize * 8) >> sy,
+        )
+    }
+
+    /// Plan one leaf: its decision, its tokens (taken out of the
+    /// shared cache) and its cost. The reconstruction and the state
+    /// are left holding it.
+    fn leaf(&mut self, r: u32, c: u32, subsize: u8) -> RdSubtree {
+        use crate::residual::{BLOCK_8X8 as B8, get_uv_tx_size};
+        self.last_cost.set(None);
+        let leaf = (self.planner)(r, c, subsize, &self.state);
+        let known = self.last_cost.take();
+        apply_inter_leaf(&mut self.state, r, c, &leaf);
+        let bsize = subsize.max(B8);
+        let mut rate = inter_leaf_bits(&leaf, self.switchable);
+        let mut tokens = Vec::new();
+        if !leaf.skip {
+            let mut cache = self.token_cache.borrow_mut();
+            for plane in 0..3usize {
+                let tx_sz = if plane == 0 {
+                    leaf.tx_size
+                } else {
+                    get_uv_tx_size(leaf.tx_size, subsize, self.ssx, self.ssy)
+                };
+                let n8 = u32::from(crate::partition::NUM_8X8_BLOCKS_WIDE_LOOKUP[bsize as usize]);
+                let (x0, y0, w, h) = self.rect(r, c, n8, plane);
+                let n0 = 4usize << tx_sz;
+                let mut y = y0;
+                while y < y0 + h {
+                    let mut x = x0;
+                    while x < x0 + w {
+                        let key = (plane, x as u32, y as u32);
+                        if let Some(t) = cache.remove(&key) {
+                            if known.is_none() {
+                                rate += self.model.block_rate(&t, plane, tx_sz, DCT_DCT, true, 1);
+                            }
+                            tokens.push((key, t));
+                        }
+                        x += n0;
+                    }
+                    y += n0;
+                }
+            }
+        }
+        let cost = known.unwrap_or_else(|| {
+            let sse = leaf_sse(
+                self.targets,
+                &self.work.borrow().planes,
+                r,
+                c,
+                bsize,
+                self.mi_cols,
+                self.mi_rows,
+                self.ssx,
+                self.ssy,
+            );
+            sse * 256 + self.bit * rate / 256
+        });
+        RdSubtree {
+            cost,
+            partitions: Vec::new(),
+            leaves: vec![((r, c), leaf)],
+            tokens,
+        }
+    }
+
+    /// `budget`: how many more levels below a prior leaf may be tried.
+    fn node(&mut self, r: u32, c: u32, bsize: u8, budget: Option<u32>) -> RdSubtree {
+        use crate::partition::{
+            NUM_8X8_BLOCKS_WIDE_LOOKUP, PARTITION_NONE, PARTITION_SPLIT, SUBSIZE_LOOKUP,
+        };
+        use crate::residual::BLOCK_8X8 as B8;
+        if r >= self.mi_rows || c >= self.mi_cols {
+            return RdSubtree::default();
+        }
+        let n8 = u32::from(NUM_8X8_BLOCKS_WIDE_LOOKUP[bsize as usize]);
+        let half = n8 >> 1;
+        let contained = r + n8 <= self.mi_rows && c + n8 <= self.mi_cols;
+        let depth = (crate::residual::BLOCK_64X64 - bsize) as usize / 3;
+        let prior = self.prior.get(&(r, c, bsize)).copied();
+        // Inside a prior leaf every node counts as a prior leaf.
+        let prior_whole = budget.is_some() || prior == Some(PARTITION_NONE);
+        let budget = budget.or(prior_whole.then_some(self.depth));
+
+        // A node the prior split into four whole quadrants is also
+        // tried as one block.
+        let merge = !prior_whole
+            && contained
+            && bsize > B8
+            && self.merge
+            && [(0, 0), (0, half), (half, 0), (half, half)]
+                .iter()
+                .all(|&(dr, dc)| {
+                    self.prior.get(&(
+                        r + dr,
+                        c + dc,
+                        SUBSIZE_LOOKUP[PARTITION_SPLIT as usize][bsize as usize],
+                    )) == Some(&PARTITION_NONE)
+                });
+        let mut whole: Option<RdSubtree> = None;
+        if contained && (prior_whole || merge) {
+            let mut sub = self.leaf(r, c, bsize);
+            sub.partitions.push(((r, c, bsize), PARTITION_NONE));
+            sub.cost += self.bit * Self::PARTITION_BITS / 2;
+            let skip = sub.leaves[0].1.skip;
+            let try_below = merge || (budget.is_some_and(|b| b > 0) && !skip);
+            let has_sub = bsize == B8 && self.sub_hints.contains_key(&(r, c));
+            if !(try_below && (bsize > B8 || has_sub)) {
+                return sub;
+            }
+            for plane in 0..3 {
+                let (x, y, w, h) = self.rect(r, c, n8, plane);
+                let mut buf = std::mem::take(&mut self.saved[depth][plane]);
+                save_region(&self.work.borrow().planes[plane], x, y, w, h, &mut buf);
+                self.saved[depth][plane] = buf;
+            }
+            self.clear_state(r, c, n8);
+            whole = Some(sub);
+        }
+
+        let split = if bsize == B8 {
+            // Below 8x8: the motion plan's elected split shape.
+            let hint = self.sub_hints.get(&(r, c)).copied();
+            match hint {
+                Some(h) => {
+                    let subsize = SUBSIZE_LOOKUP[h.partition as usize][B8 as usize];
+                    let mut sub = self.leaf(r, c, subsize);
+                    sub.partitions.push(((r, c, bsize), h.partition));
+                    sub.cost += self.bit * Self::PARTITION_BITS;
+                    sub
+                }
+                None => {
+                    let mut sub = self.leaf(r, c, bsize);
+                    sub.partitions.push(((r, c, bsize), PARTITION_NONE));
+                    sub
+                }
+            }
+        } else {
+            let subsize = SUBSIZE_LOOKUP[PARTITION_SPLIT as usize][bsize as usize];
+            let mut split = RdSubtree {
+                cost: self.bit * Self::PARTITION_BITS,
+                partitions: vec![((r, c, bsize), PARTITION_SPLIT)],
+                ..RdSubtree::default()
+            };
+            let below = budget.map(|b| b.saturating_sub(1));
+            for (dr, dc) in [(0, 0), (0, half), (half, 0), (half, half)] {
+                let child = self.node(r + dr, c + dc, subsize, below);
+                split.cost += child.cost;
+                split.partitions.extend(child.partitions);
+                split.leaves.extend(child.leaves);
+                split.tokens.extend(child.tokens);
+            }
+            split
+        };
+        match whole {
+            Some(w) if w.cost <= split.cost => {
+                for plane in 0..3 {
+                    let (x, y, ww, h) = self.rect(r, c, n8, plane);
+                    let buf = std::mem::take(&mut self.saved[depth][plane]);
+                    restore_region(&mut self.work.borrow_mut().planes[plane], x, y, ww, h, &buf);
+                    self.saved[depth][plane] = buf;
+                }
+                self.clear_state(r, c, n8);
+                apply_inter_leaf(&mut self.state, r, c, &w.leaves[0].1);
+                w
+            }
+            _ => split,
+        }
+    }
 }
 
 /// Assemble one frame under [`EntropyOpts`]: first against the loaded
@@ -6387,9 +7399,7 @@ pub(crate) fn encode_pframe_lossy_scaled(
     let sign_bias = [false; 4];
     let seg = hdr.segmentation;
     let quant = hdr.quantization;
-    let rdoq_model = entropy
-        .filter(|e| e.rdoq)
-        .map(|e| crate::rdoq::RdoqModel::new(&e.base.coef_probs, bit_depth));
+    let rdoq_model = entropy.and_then(|e| e.rdoq_model(bit_depth));
 
     // Virtual reference: the ZEROMV scaled prediction of the whole
     // frame at the current size — the partition planner's stand-in.
@@ -6878,6 +7888,7 @@ pub(crate) fn encode_sequence_lossy_resized_planes(
         base: &kf_base,
         forward_updates: true,
         rdoq: true,
+        tuned: false,
     };
     let kf_stash = EntropyStash::default();
     let encode_kf = |hdr2: &Vp9FrameHeader| {
@@ -6947,6 +7958,7 @@ pub(crate) fn encode_sequence_lossy_resized_planes(
             base: &base,
             forward_updates: true,
             rdoq: true,
+            tuned: false,
         };
         let stash = EntropyStash::default();
         let same_size = (w, h) == (pw, ph);
@@ -7676,6 +8688,8 @@ impl LossyGopEncoder {
                     u32::from(fmt.bit_depth),
                     kf_q,
                     self.tuning.threads,
+                    tile_cols_log2,
+                    self.tuning.intra_modes,
                 )
             } else {
                 plan_keyframe_tree(
@@ -7696,6 +8710,7 @@ impl LossyGopEncoder {
                 base: &kf_base,
                 forward_updates: true,
                 rdoq: true,
+                tuned: self.tuning.intra_rd,
             };
             let kf_stash = EntropyStash::default();
             // Chain-model sequences take the round-441 keyframe skip
@@ -7840,6 +8855,7 @@ impl LossyGopEncoder {
             base: &base,
             forward_updates: true,
             rdoq: true,
+            tuned: self.tuning.intra_rd,
         };
         let stash = EntropyStash::default();
         let tuning = self.tuning;
@@ -8665,6 +9681,7 @@ impl StructuredGopEncoder {
             base: &base,
             forward_updates: true,
             rdoq: self.structure.coefficient_rdo,
+            tuned: false,
         };
         let stash = EntropyStash::default();
         let encode = |hdr2: &Vp9FrameHeader| {
@@ -8845,6 +9862,7 @@ impl StructuredGopEncoder {
             base: &base,
             forward_updates: true,
             rdoq: self.structure.coefficient_rdo,
+            tuned: false,
         };
         let stash = EntropyStash::default();
         let encode = |hdr2: &Vp9FrameHeader| {
@@ -9909,6 +10927,7 @@ pub(crate) fn encode_sequence_lossy_rc_420_budgeted(
         base: &kf_base,
         forward_updates: true,
         rdoq: true,
+        tuned: false,
     };
     let kf_encode_at = |hdr: &Vp9FrameHeader, q: u8| {
         let plan = plan_keyframe_tree(&kf_targets, mi_rows, mi_cols, true, true, 8, q);
@@ -10006,6 +11025,7 @@ pub(crate) fn encode_sequence_lossy_rc_420_budgeted(
             base: &base,
             forward_updates: true,
             rdoq: true,
+            tuned: false,
         };
         let encode_at = |hdr: &Vp9FrameHeader| {
             encode_pframe_lossy_tree_motion_opts(

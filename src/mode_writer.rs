@@ -68,6 +68,19 @@ fn subtree_contains(tree: &[i32], node: i32, target: i32) -> bool {
     subtree_contains(tree, tree[base], target) || subtree_contains(tree, tree[base + 1], target)
 }
 
+/// Cost (1/256 bit) of the bit path to `value` under `tree`, each
+/// branch priced at `prob( node )`.
+pub(crate) fn tree_cost<F>(tree: &[i32], value: i32, mut prob: F) -> u32
+where
+    F: FnMut(usize) -> u8,
+{
+    tree_path(tree, value).map_or(0, |path| {
+        path.into_iter()
+            .map(|(node, bit)| crate::entropy_model::bool_cost(bit, prob(node).max(1)))
+            .sum()
+    })
+}
+
 /// Generic §9.3.1 tree-write: emit the bit path to `value` under `tree`,
 /// coding each branch with `prob( node )`. Inverse of
 /// `mode_info::tree_decode`.

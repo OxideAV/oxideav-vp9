@@ -503,10 +503,23 @@ pub(crate) fn block_inter_predict_into<R: SampleRows, O: Px>(
         for (r, dst) in emu.chunks_exact_mut(fw).enumerate() {
             let ry = (iy + r as i32 - 3).clamp(0, last_y) as usize;
             let row = rows_of.row(ry);
-            for (c, d) in dst.iter_mut().enumerate() {
-                // In range: the caller's `ref_fits`.
-                *d = row[(ix + c as i32 - 3).clamp(0, last_x) as usize].get() as u16;
+            // In range: the caller's `ref_fits`. Columns left of the
+            // plane repeat its first sample, columns right of it its
+            // last; the ones between are a plain run of the row.
+            let x0 = ix - 3;
+            let lead = ((-x0).clamp(0, fw as i32)) as usize;
+            let run_end = ((last_x + 1 - x0).clamp(lead as i32, fw as i32)) as usize;
+            dst[..lead].fill(row[0].get() as u16);
+            if run_end > lead {
+                let from = (x0 + lead as i32) as usize;
+                for (d, s) in dst[lead..run_end]
+                    .iter_mut()
+                    .zip(&row[from..from + run_end - lead])
+                {
+                    *d = s.get() as u16;
+                }
             }
+            dst[run_end..].fill(row[last_x as usize].get() as u16);
         }
         let win = Window {
             data: &*emu,

@@ -27,8 +27,23 @@ use crate::intra::Plane;
 /// its last column / row replicated out to the coded extents).
 pub(crate) struct RefGrid {
     data: Vec<u16>,
+    /// The same samples as bytes when every one fits (8-bit content),
+    /// else empty: twice the samples per vector register in the sums.
+    narrow: Vec<u8>,
     stride: usize,
     pad: usize,
+}
+
+/// `samples` as bytes when every one fits, else empty.
+pub(crate) fn narrow_samples(samples: &[u16]) -> Vec<u8> {
+    let mut all = 0u16;
+    for &s in samples {
+        all |= s;
+    }
+    if all > 255 {
+        return Vec::new();
+    }
+    samples.iter().map(|&s| s as u8).collect()
 }
 
 impl RefGrid {
@@ -58,8 +73,10 @@ impl RefGrid {
             }
             row[pad + vis_w..].fill(last);
         }
+        let narrow = narrow_samples(&data);
         Self {
             data,
+            narrow,
             stride: gw,
             pad,
         }
@@ -86,10 +103,24 @@ fn row_sad(a: &[u16], b: &[u16]) -> u32 {
     s
 }
 
+/// [`row_sad`] over byte samples (rows of at most 64).
+#[inline]
+fn row_sad8(a: &[u8], b: &[u8]) -> u32 {
+    let mut s = 0u16;
+    for (&x, &y) in a.iter().zip(b) {
+        s += u16::from(x.abs_diff(y));
+    }
+    u32::from(s)
+}
+
 /// One frame's search inputs: the target luma plane, the extended
 /// reference, the largest vector component allowed (full pels) and the
 /// SAD price of one estimated motion-vector bit.
 pub(crate) struct Search<'a> {
+    /// The target luma plane as bytes ([`narrow_samples`]; may be
+    /// empty): with a reference that also has its byte form, the sums
+    /// run on bytes — the same values.
+    pub target8: &'a [u8],
     pub target: &'a Plane,
     pub reference: &'a RefGrid,
     pub range: i32,
@@ -142,6 +173,20 @@ impl Search<'_> {
         let tw = self.target.width();
         let ts = self.target.samples();
         let mut sum = 0u32;
+        if !self.target8.is_empty() && !self.reference.narrow.is_empty() && bw <= 64 {
+            let g = self.reference;
+            let gx = (bx + dx + g.pad as i32) as usize;
+            let gy = (by + dy + g.pad as i32) as usize;
+            for i in 0..bh {
+                let at = (by as usize + i) * tw + bx as usize;
+                let rat = (gy + i) * g.stride + gx;
+                sum += row_sad8(&self.target8[at..at + bw], &g.narrow[rat..rat + bw]);
+                if sum >= bound {
+                    return sum;
+                }
+            }
+            return sum;
+        }
         for i in 0..bh {
             let at = (by as usize + i) * tw + bx as usize;
             sum += row_sad(
@@ -279,6 +324,7 @@ mod tests {
             let (t, r) = planes(128, 128, dy, dx);
             let grid = RefGrid::new(&r, 128, 128, 128, 128, 128, 40);
             let s = Search {
+                target8: &[],
                 target: &t,
                 reference: &grid,
                 range: 32,
@@ -296,6 +342,7 @@ mod tests {
         let (t, r) = planes(160, 160, 30, -29);
         let grid = RefGrid::new(&r, 160, 160, 160, 160, 160, 40);
         let s = Search {
+            target8: &[],
             target: &t,
             reference: &grid,
             range: 32,
@@ -320,6 +367,7 @@ mod tests {
         let (t, r) = planes(128, 128, 0, 40);
         let grid = RefGrid::new(&r, 128, 128, 128, 128, 128, 24);
         let s = Search {
+            target8: &[],
             target: &t,
             reference: &grid,
             range: 16,

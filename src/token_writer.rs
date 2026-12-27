@@ -79,7 +79,17 @@ pub(crate) fn write_token(
     token: u32,
     probs: &[u8; 10],
 ) -> Result<(), Error> {
-    for (node, bit) in token_bit_path(token)? {
+    // The paths of the eleven tokens, resolved once.
+    static PATHS: std::sync::OnceLock<Vec<Vec<(usize, u32)>>> = std::sync::OnceLock::new();
+    let paths = PATHS.get_or_init(|| {
+        (0..=DCT_VAL_CATEGORY6)
+            .map(|t| token_bit_path(t).expect("every token has a tree path"))
+            .collect()
+    });
+    let Some(path) = paths.get(token as usize) else {
+        return Err(Error::Unsupported);
+    };
+    for &(node, bit) in path {
         enc.write_bool(bit, u32::from(probs[node]));
     }
     Ok(())

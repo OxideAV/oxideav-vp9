@@ -100,6 +100,15 @@ fn gains() -> &'static [Vec<u64>; 4] {
     })
 }
 
+/// The mean of [`gains`] per transform size.
+fn gain_means() -> &'static [u64; 4] {
+    static M: std::sync::OnceLock<[u64; 4]> = std::sync::OnceLock::new();
+    M.get_or_init(|| {
+        let g = gains();
+        std::array::from_fn(|tx| g[tx].iter().sum::<u64>() / g[tx].len() as u64)
+    })
+}
+
 /// `[tx][plane>0][is_inter][band][ctx][N]` per-cell cost table.
 type CellCosts<const N: usize> = [[[[[[u32; N]; 6]; 6]; 2]; 2]; 4];
 
@@ -230,7 +239,15 @@ impl RdoqModel {
         for (i, c) in coefs.iter_mut().enumerate() {
             let q = i64::from(if i == 0 { dc_quant } else { ac_quant });
             let a = c.abs() * dq_denom;
-            let t = ((64 * a + q * self.rounding) / (64 * q)).min(max_tok);
+            let num = 64 * a + q * self.rounding;
+            // Most coefficients quantise to zero: a quotient of two
+            // non-negative numbers is zero exactly when the dividend is
+            // the smaller.
+            if num < 64 * q {
+                *c = 0;
+                continue;
+            }
+            let t = (num / (64 * q)).min(max_tok);
             *c = if *c < 0 { -t } else { t };
         }
     }
@@ -444,7 +461,7 @@ pub(crate) struct BlockRd {
 /// the unit of [`BlockRd`] (`1/256` pixel-SSE): what a bit of mode or
 /// partition syntax costs next to the token rate of [`block_rd`].
 pub(crate) fn mode_lambda_at(ml: (u64, u64), ac_q: i32) -> u64 {
-    let g_ref = gains()[1].iter().sum::<u64>() / 64;
+    let g_ref = gain_means()[1];
     let acq = ac_q as u64;
     ml.0 * acq * acq * g_ref / ml.1
 }
@@ -464,39 +481,59 @@ pub(crate) fn block_rd(
 ) -> BlockRd {
     let tx = tx_sz as usize;
     let n = orig.len();
+    debug_assert_eq!(n, 16usize << (2 * tx));
     let dd: i64 = if tx_sz == 3 { 2 } else { 1 };
-    let g = gains();
-    let g_mean = g[tx].iter().sum::<u64>() / n as u64;
-    let g_ref = g[1].iter().sum::<u64>() / 64;
-    let mut coded = 0u128;
-    let mut zeroed = 0u128;
+    let g_mean = gain_means()[tx];
+    let g_ref = gain_means()[1];
+    // The two sums of squares in 64 bits while every term is known to
+    // fit (magnitudes below 2^26 and at most 1024 terms keep the sums
+    // below 2^62); anything larger takes the 128-bit form.
+    let (mut coded64, mut zeroed64, mut seen) = (0u64, 0u64, 0u64);
     for (pos, (&o, &l)) in orig.iter().zip(lvl).enumerate() {
         let q = i64::from(if pos == 0 { dc_q } else { ac_q });
-        let c = o.abs() * dd;
-        let e = c - l.abs() * q;
-        coded += (e as i128 * e as i128) as u128;
-        zeroed += (c as i128 * c as i128) as u128;
+        let c = o.wrapping_abs().wrapping_mul(dd);
+        let e = c.wrapping_sub(l.wrapping_abs().wrapping_mul(q));
+        seen |= c.unsigned_abs() | e.unsigned_abs() | o.unsigned_abs() | l.unsigned_abs();
+        coded64 = coded64.wrapping_add((e.wrapping_mul(e)) as u64);
+        zeroed64 = zeroed64.wrapping_add((c.wrapping_mul(c)) as u64);
     }
-    let scale = |d: u128| (d * u128::from(g_mean) / (dd * dd) as u128) as u64;
-    let scan = get_scan(plane, tx_sz, DCT_DCT);
-    let mut bits = 1u64;
-    let mut zeros = 0u64;
-    for &p in scan.iter() {
-        let m = lvl[p as usize].unsigned_abs();
-        if m == 0 {
-            zeros += 1;
-        } else {
-            bits += zeros + 3 + 2 * u64::from(64 - m.leading_zeros());
-            zeros = 0;
+    let (coded, zeroed) = if seen < (1 << 26) && n <= 1024 {
+        (u128::from(coded64), u128::from(zeroed64))
+    } else {
+        let mut coded = 0u128;
+        let mut zeroed = 0u128;
+        for (pos, (&o, &l)) in orig.iter().zip(lvl).enumerate() {
+            let q = i64::from(if pos == 0 { dc_q } else { ac_q });
+            let c = o.abs() * dd;
+            let e = c - l.abs() * q;
+            coded += (e as i128 * e as i128) as u128;
+            zeroed += (c as i128 * c as i128) as u128;
         }
-    }
+        (coded, zeroed)
+    };
+    let scale = |d: u128| (d * u128::from(g_mean) / (dd * dd) as u128) as u64;
+    let estimate = || {
+        let scan = get_scan(plane, tx_sz, DCT_DCT);
+        let mut bits = 1u64;
+        let mut zeros = 0u64;
+        for &p in scan.iter() {
+            let m = lvl[p as usize].unsigned_abs();
+            if m == 0 {
+                zeros += 1;
+            } else {
+                bits += zeros + 3 + 2 * u64::from(64 - m.leading_zeros());
+                zeros = 0;
+            }
+        }
+        bits
+    };
     let acq = ac_q as u64;
     let lambda = ml.0 * acq * acq * g_ref / ml.1;
     let rate = match model {
         Some((m, is_inter, tx_type)) => {
             m.block_rate(lvl, plane, tx_sz, tx_type, is_inter, 1) * lambda / 256
         }
-        None => bits * lambda,
+        None => estimate() * lambda,
     };
     BlockRd {
         coded: scale(coded),
@@ -542,7 +579,7 @@ pub(crate) fn rdoq_block(model: &RdoqModel, b: &RdoqBlock<'_>, lvl: &mut [i64]) 
     // with qstep_px² = ac_q² × g_mean / 256 (dequant-domain step ac_q,
     // pixel gain g_mean). Cleared of fractions:
     //   ΔD × g[pos] × 256 × LAMBDA.1 ≤ LAMBDA.0 × ac_q² × g_mean × ΔR × dd²
-    let g_mean: u64 = g.iter().sum::<u64>() / seg_eob as u64;
+    let g_mean: u64 = gain_means()[tx];
     let acq = b.ac_q as u64;
     let rhs_scale: u128 =
         u128::from(model.lambda.0) * u128::from(acq * acq) * u128::from(g_mean) * (dd * dd) as u128;

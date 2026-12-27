@@ -4046,6 +4046,7 @@ fn plan_inter_partitions(
         search_range,
         sub8x8,
         None,
+        1,
     )
 }
 
@@ -4076,6 +4077,7 @@ fn plan_inter_partitions_with(
     search_range: i32,
     sub8x8: bool,
     pattern: Option<&PatternPlan<'_>>,
+    threads: usize,
 ) -> (InterPartitionMap, InterMvHints, InterSub8x8Hints) {
     use crate::partition::{
         NUM_8X8_BLOCKS_WIDE_LOOKUP, PARTITION_HORZ, PARTITION_NONE, PARTITION_SPLIT,
@@ -4092,23 +4094,102 @@ fn plan_inter_partitions_with(
     // of the leaf covering it.
     let mut decided: Option<Vec<u8>> = None;
     if let Some(pp) = pattern.filter(|_| search_range > 0) {
-        let mut td = TopDownPlan {
-            search: pp.search,
-            prev: pp.prev,
-            mi_rows,
-            mi_cols,
-            field: std::mem::take(&mut field),
-            cell_cost: std::mem::take(&mut cell_sad),
-            decided: vec![crate::residual::BLOCK_8X8; (mi_rows * mi_cols) as usize],
-        };
-        for r in (0..mi_rows).step_by(8) {
-            for c in (0..mi_cols).step_by(8) {
-                td.node(r, c, BLOCK_64X64, None);
+        let cells = (mi_rows * mi_cols) as usize;
+        let sb_rows = mi_rows.div_ceil(8) as usize;
+        let sb_cols = mi_cols.div_ceil(8) as usize;
+        let workers = threads.clamp(1, sb_rows.max(1));
+        if workers > 1 {
+            // Superblock rows as a wavefront: a node starts from the
+            // vectors of its left, above and above-right neighbours,
+            // so a row runs two superblocks behind the row above and
+            // every node sees what the raster order shows it.
+            struct Shared {
+                field: Vec<(i32, i32)>,
+                cell_cost: Vec<u64>,
+                decided: Vec<u8>,
+                done: Vec<usize>,
             }
+            let shared = std::sync::Mutex::new(Shared {
+                field: std::mem::take(&mut field),
+                cell_cost: std::mem::take(&mut cell_sad),
+                decided: vec![crate::residual::BLOCK_8X8; cells],
+                done: vec![0; sb_rows],
+            });
+            let wake = std::sync::Condvar::new();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let mc = mi_cols as usize;
+            let worker = || {
+                let mut td = TopDownPlan {
+                    search: pp.search,
+                    prev: pp.prev,
+                    mi_rows,
+                    mi_cols,
+                    field: vec![(0i32, 0i32); cells],
+                    cell_cost: vec![0u64; cells],
+                    decided: vec![crate::residual::BLOCK_8X8; cells],
+                };
+                loop {
+                    let sr = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if sr >= sb_rows {
+                        break;
+                    }
+                    let (r0, r1) = (sr * 8, (sr * 8 + 8).min(mi_rows as usize));
+                    for sc in 0..sb_cols {
+                        let (c0, c1) = (sc * 8, (sc * 8 + 8).min(mc));
+                        if sr > 0 {
+                            let mut g = shared.lock().expect("motion plan state");
+                            while g.done[sr - 1] < (sc + 2).min(sb_cols) {
+                                g = wake.wait(g).expect("motion plan state");
+                            }
+                            // The row above, as far as a node of this
+                            // superblock reads it (one cell past it).
+                            let above = (r0 - 1) * mc;
+                            let (a, b) = (above + c0, above + (c1 + 1).min(mc));
+                            td.field[a..b].copy_from_slice(&g.field[a..b]);
+                        }
+                        td.node(r0 as u32, c0 as u32, BLOCK_64X64, None);
+                        let mut g = shared.lock().expect("motion plan state");
+                        for r in r0..r1 {
+                            let (a, b) = (r * mc + c0, r * mc + c1);
+                            g.field[a..b].copy_from_slice(&td.field[a..b]);
+                            g.cell_cost[a..b].copy_from_slice(&td.cell_cost[a..b]);
+                            g.decided[a..b].copy_from_slice(&td.decided[a..b]);
+                        }
+                        g.done[sr] = sc + 1;
+                        drop(g);
+                        wake.notify_all();
+                    }
+                }
+            };
+            std::thread::scope(|scope| {
+                for _ in 1..workers {
+                    scope.spawn(worker);
+                }
+                worker();
+            });
+            let done = shared.into_inner().expect("motion plan state");
+            field = done.field;
+            cell_sad = done.cell_cost;
+            decided = Some(done.decided);
+        } else {
+            let mut td = TopDownPlan {
+                search: pp.search,
+                prev: pp.prev,
+                mi_rows,
+                mi_cols,
+                field: std::mem::take(&mut field),
+                cell_cost: std::mem::take(&mut cell_sad),
+                decided: vec![crate::residual::BLOCK_8X8; cells],
+            };
+            for r in (0..mi_rows).step_by(8) {
+                for c in (0..mi_cols).step_by(8) {
+                    td.node(r, c, BLOCK_64X64, None);
+                }
+            }
+            field = td.field;
+            cell_sad = td.cell_cost;
+            decided = Some(td.decided);
         }
-        field = td.field;
-        cell_sad = td.cell_cost;
-        decided = Some(td.decided);
     } else if search_range > 0 {
         for r in 0..mi_rows {
             for c in 0..mi_cols {
@@ -4138,96 +4219,143 @@ fn plan_inter_partitions_with(
     // margin against the cell's best single-vector SAD.
     let mut sub_hints: InterSub8x8Hints = std::collections::HashMap::new();
     if sub8x8 && search_range > 0 {
-        for r in 0..mi_rows {
-            for c in 0..mi_cols {
-                let cell = (r * mi_cols + c) as usize;
-                // A split needs `sub_sad + margin * n_mvs < cell_sad`
-                // with at least two coded vectors: below that floor no
-                // quadrant result can elect one.
-                if pattern.is_some() && cell_sad[cell] <= 2 * SUB8X8_SPLIT_MARGIN_PER_MV {
-                    continue;
+        let field = &field;
+        let cell_sad = &cell_sad;
+        let probe = |r: u32, c: u32| -> Option<Sub8x8Hint> {
+            let cell = (r * mi_cols + c) as usize;
+            // A split needs `sub_sad + margin * n_mvs < cell_sad`
+            // with at least two coded vectors: below that floor no
+            // quadrant result can elect one.
+            if pattern.is_some() && cell_sad[cell] <= 2 * SUB8X8_SPLIT_MARGIN_PER_MV {
+                return None;
+            }
+            let mut near = [field[cell]; 5];
+            if c > 0 {
+                near[1] = field[cell - 1];
+            }
+            if c + 1 < mi_cols {
+                near[2] = field[cell + 1];
+            }
+            if r > 0 {
+                near[3] = field[cell - mi_cols as usize];
+            }
+            if r + 1 < mi_rows {
+                near[4] = field[cell + mi_cols as usize];
+            }
+            // Quadrants in §6.4.16 idy * 2 + idx layout.
+            let mut qmv = [(0i32, 0i32); 4];
+            let mut qsad = [0u64; 4];
+            for (q, (dy2, dx2)) in [(0i32, 0i32), (0, 1), (1, 0), (1, 1)]
+                .into_iter()
+                .enumerate()
+            {
+                let ((dy, dx), best_sad, zero_sad) = if let Some(pp) = pattern {
+                    pp.search.block(
+                        (c * 8) as i32 + 4 * dx2,
+                        (r * 8) as i32 + 4 * dy2,
+                        4,
+                        4,
+                        &near,
+                        near[0],
+                    )
+                } else {
+                    search_block_mv_wh(
+                        &targets[0],
+                        reference[0].0,
+                        reference[0].1,
+                        ref_w as i32,
+                        ref_h as i32,
+                        (c * 8) as i32 + 4 * dx2,
+                        (r * 8) as i32 + 4 * dy2,
+                        4,
+                        4,
+                        search_range,
+                    )
+                };
+                if (dy, dx) != (0, 0) && best_sad + SUB8X8_QUAD_MARGIN < zero_sad {
+                    qmv[q] = (dy, dx);
+                    qsad[q] = best_sad;
+                } else {
+                    qsad[q] = zero_sad;
                 }
-                let mut near = [field[cell]; 5];
-                if c > 0 {
-                    near[1] = field[cell - 1];
-                }
-                if c + 1 < mi_cols {
-                    near[2] = field[cell + 1];
-                }
-                if r > 0 {
-                    near[3] = field[cell - mi_cols as usize];
-                }
-                if r + 1 < mi_rows {
-                    near[4] = field[cell + mi_cols as usize];
-                }
-                // Quadrants in §6.4.16 idy * 2 + idx layout.
-                let mut qmv = [(0i32, 0i32); 4];
-                let mut qsad = [0u64; 4];
-                for (q, (dy2, dx2)) in [(0i32, 0i32), (0, 1), (1, 0), (1, 1)]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let ((dy, dx), best_sad, zero_sad) = if let Some(pp) = pattern {
-                        pp.search.block(
-                            (c * 8) as i32 + 4 * dx2,
-                            (r * 8) as i32 + 4 * dy2,
-                            4,
-                            4,
-                            &near,
-                            near[0],
-                        )
-                    } else {
-                        search_block_mv_wh(
-                            &targets[0],
-                            reference[0].0,
-                            reference[0].1,
-                            ref_w as i32,
-                            ref_h as i32,
-                            (c * 8) as i32 + 4 * dx2,
-                            (r * 8) as i32 + 4 * dy2,
-                            4,
-                            4,
-                            search_range,
-                        )
-                    };
-                    if (dy, dx) != (0, 0) && best_sad + SUB8X8_QUAD_MARGIN < zero_sad {
-                        qmv[q] = (dy, dx);
-                        qsad[q] = best_sad;
-                    } else {
-                        qsad[q] = zero_sad;
+            }
+            if qmv.iter().all(|&m| m == qmv[0]) {
+                return None; // uniform quadrant motion — no split.
+            }
+            // Shape: HORZ when rows agree, VERT when columns agree,
+            // SPLIT otherwise; coded-vector count per §6.4.16 (the
+            // visited cells).
+            let (partition, n_mvs) = if qmv[0] == qmv[1] && qmv[2] == qmv[3] {
+                (PARTITION_HORZ, 2u64)
+            } else if qmv[0] == qmv[2] && qmv[1] == qmv[3] {
+                (PARTITION_VERT, 2u64)
+            } else {
+                (PARTITION_SPLIT, 4u64)
+            };
+            let sub_sad: u64 = qsad.iter().sum();
+            // Election needs BOTH the absolute per-coded-vector
+            // margin and a large (>= 2x) relative improvement: on
+            // noise-like content the minimum-of-search quadrant
+            // SADs sit only slightly below the single-vector SAD
+            // (a statistical artefact, not motion), and a split
+            // elected there would also forgo the >= 8x8 leaf's
+            // compound / multi-reference candidates.
+            if sub_sad + SUB8X8_SPLIT_MARGIN_PER_MV * n_mvs < cell_sad[cell]
+                && 2 * sub_sad < cell_sad[cell]
+            {
+                Some(Sub8x8Hint {
+                    partition,
+                    cell_mvs: qmv,
+                })
+            } else {
+                None
+            }
+        };
+        let workers = if pattern.is_some() {
+            threads.clamp(1, (mi_rows as usize).max(1))
+        } else {
+            1
+        };
+        if workers > 1 {
+            // Every cell's probe reads the finished field only: rows
+            // are handed out to the workers and the elected splits
+            // collected.
+            let next = std::sync::atomic::AtomicU32::new(0);
+            let worker = || {
+                let mut found = Vec::new();
+                loop {
+                    let r = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if r >= mi_rows {
+                        break;
+                    }
+                    for c in 0..mi_cols {
+                        if let Some(hint) = probe(r, c) {
+                            found.push(((r, c), hint));
+                        }
                     }
                 }
-                if qmv.iter().all(|&m| m == qmv[0]) {
-                    continue; // uniform quadrant motion — no split.
-                }
-                // Shape: HORZ when rows agree, VERT when columns agree,
-                // SPLIT otherwise; coded-vector count per §6.4.16 (the
-                // visited cells).
-                let (partition, n_mvs) = if qmv[0] == qmv[1] && qmv[2] == qmv[3] {
-                    (PARTITION_HORZ, 2u64)
-                } else if qmv[0] == qmv[2] && qmv[1] == qmv[3] {
-                    (PARTITION_VERT, 2u64)
-                } else {
-                    (PARTITION_SPLIT, 4u64)
-                };
-                let sub_sad: u64 = qsad.iter().sum();
-                // Election needs BOTH the absolute per-coded-vector
-                // margin and a large (>= 2x) relative improvement: on
-                // noise-like content the minimum-of-search quadrant
-                // SADs sit only slightly below the single-vector SAD
-                // (a statistical artefact, not motion), and a split
-                // elected there would also forgo the >= 8x8 leaf's
-                // compound / multi-reference candidates.
-                if sub_sad + SUB8X8_SPLIT_MARGIN_PER_MV * n_mvs < cell_sad[cell]
-                    && 2 * sub_sad < cell_sad[cell]
-                {
-                    sub_hints.insert(
-                        (r, c),
-                        Sub8x8Hint {
-                            partition,
-                            cell_mvs: qmv,
-                        },
-                    );
+                found
+            };
+            let found: Vec<Vec<((u32, u32), Sub8x8Hint)>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (1..workers).map(|_| scope.spawn(worker)).collect();
+                let mine = worker();
+                std::iter::once(mine)
+                    .chain(
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("sub-8x8 probe worker panicked")),
+                    )
+                    .collect()
+            });
+            for part in found {
+                sub_hints.extend(part);
+            }
+        } else {
+            for r in 0..mi_rows {
+                for c in 0..mi_cols {
+                    if let Some(hint) = probe(r, c) {
+                        sub_hints.insert((r, c), hint);
+                    }
                 }
             }
         }
@@ -4786,6 +4914,36 @@ fn select_inter_leaf_tx_rd(
     (tx, blocks, all_zero, cheaper_uncoded)
 }
 
+/// Copy the samples of one `>= BLOCK_8X8` leaf's region (clipped to
+/// the planes) from `from` to `to`, all three planes.
+#[allow(clippy::too_many_arguments)]
+fn copy_leaf_region(
+    from: &[Plane; 3],
+    to: &mut [Plane; 3],
+    r: u32,
+    c: u32,
+    mi_size: u8,
+    ssx: bool,
+    ssy: bool,
+) {
+    let n8w = usize::from(crate::partition::NUM_8X8_BLOCKS_WIDE_LOOKUP[mi_size as usize]);
+    let n8h = usize::from(crate::partition::NUM_8X8_BLOCKS_HIGH_LOOKUP[mi_size as usize]);
+    for (plane, (src, dst)) in from.iter().zip(to.iter_mut()).enumerate() {
+        let (sx, sy) = (usize::from(plane > 0 && ssx), usize::from(plane > 0 && ssy));
+        let (pw, ph) = (src.width(), src.height());
+        let (x0, y0) = ((c as usize * 8) >> sx, (r as usize * 8) >> sy);
+        let x1 = (x0 + ((n8w * 8) >> sx)).min(pw);
+        let y1 = (y0 + ((n8h * 8) >> sy)).min(ph);
+        if x1 <= x0 {
+            continue;
+        }
+        let (s, d) = (src.samples(), dst.samples_mut());
+        for y in y0..y1 {
+            d[y * pw + x0..y * pw + x1].copy_from_slice(&s[y * pw + x0..y * pw + x1]);
+        }
+    }
+}
+
 /// §6.4.16 `interp_filter` election for one `>= BLOCK_8X8` leaf whose
 /// motion is decided: under a `SWITCHABLE` frame filter and non-zero
 /// motion, predict the leaf under every §8.5.2.4 kernel (`EIGHTTAP` /
@@ -4793,12 +4951,15 @@ fn select_inter_leaf_tx_rd(
 /// kernel with the least full-leaf SSE against the targets (ties keep
 /// the lower index, i.e. `EIGHTTAP`). Zero motion — kernel-invariant,
 /// phase 0 being the identity tap — and non-switchable frames return
-/// `EIGHTTAP` (the frame value is what the writer codes).
+/// `EIGHTTAP` (the frame value is what the writer codes). When the
+/// election runs, the winner's prediction is left in the leaf's region
+/// of `keep` and the second value returned is `true`.
 #[allow(clippy::too_many_arguments)]
 fn elect_leaf_interp_filter(
     hdr: &Vp9FrameHeader,
     targets: &[Plane; 3],
     scratch: &mut [Plane; 3],
+    keep: &mut [Plane; 3],
     reference: &[(&[i32], usize); 3],
     second: Option<&[(&[i32], usize); 3]>,
     ref_w: u32,
@@ -4813,13 +4974,13 @@ fn elect_leaf_interp_filter(
     ssx: bool,
     ssy: bool,
     bit_depth: u32,
-) -> u8 {
+) -> (u8, bool) {
     if hdr.interpolation_filter != crate::mode_info::SWITCHABLE {
-        return 0;
+        return (0, false);
     }
     let lists = 1 + usize::from(is_compound);
     if mv[..lists].iter().all(|m| *m == [0, 0]) {
-        return 0;
+        return (0, false);
     }
     let mut best = (u64::MAX, 0u8);
     for f in 0..crate::mode_info::SWITCHABLE_FILTERS as u8 {
@@ -4830,9 +4991,10 @@ fn elect_leaf_interp_filter(
         let sse = leaf_sse(targets, scratch, r, c, mi_size, mi_cols, mi_rows, ssx, ssy);
         if sse < best.0 {
             best = (sse, f);
+            copy_leaf_region(scratch, keep, r, c, mi_size, ssx, ssy);
         }
     }
-    best.1
+    (best.1, true)
 }
 
 /// Sum of squared `target − work` errors over one leaf's region, all
@@ -4863,14 +5025,22 @@ fn leaf_sse(
         let region_h = ((u32::from(crate::partition::NUM_8X8_BLOCKS_HIGH_LOOKUP[mi_size as usize])
             * 8)
             >> u32::from(sub_y)) as usize;
-        for i in 0..region_h {
-            for j in 0..region_w {
-                let (x, y) = (base_x + j, base_y + i);
-                if x < maxx && y < maxy {
-                    let d = i64::from(targets[plane].get(x, y)) - i64::from(work[plane].get(x, y));
-                    sse += (d * d) as u64;
-                }
+        let (tw, ww) = (targets[plane].width(), work[plane].width());
+        let (ts, ps) = (targets[plane].samples(), work[plane].samples());
+        let x_end = (base_x + region_w).min(maxx);
+        if x_end <= base_x {
+            continue;
+        }
+        for y in base_y..(base_y + region_h).min(maxy) {
+            let mut row = 0u32;
+            for (&a, &b) in ts[y * tw + base_x..y * tw + x_end]
+                .iter()
+                .zip(&ps[y * ww + base_x..y * ww + x_end])
+            {
+                let d = u32::from(a.abs_diff(b));
+                row += d * d;
             }
+            sse += u64::from(row);
         }
     }
     sse
@@ -4896,14 +5066,21 @@ fn leaf_luma_sad(
     let region = (num8x8 * 8) as usize;
     let region_h = usize::from(crate::partition::NUM_8X8_BLOCKS_HIGH_LOOKUP[mi_size as usize]) * 8;
     let mut sad = 0u64;
-    for i in 0..region_h {
-        for j in 0..region {
-            let (x, y) = (base_x + j, base_y + i);
-            if x < maxx && y < maxy {
-                let d = targets[0].get(x, y) - work[0].get(x, y);
-                sad += d.unsigned_abs() as u64;
-            }
+    let (tw, ww) = (targets[0].width(), work[0].width());
+    let (ts, ps) = (targets[0].samples(), work[0].samples());
+    let x_end = (base_x + region).min(maxx);
+    if x_end <= base_x {
+        return 0;
+    }
+    for y in base_y..(base_y + region_h).min(maxy) {
+        let mut row = 0u32;
+        for (&a, &b) in ts[y * tw + base_x..y * tw + x_end]
+            .iter()
+            .zip(&ps[y * ww + base_x..y * ww + x_end])
+        {
+            row += u32::from(a.abs_diff(b));
         }
+        sad += u64::from(row);
     }
     sad
 }
@@ -5931,7 +6108,13 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
     let grid_last = pattern.then(|| mk_grid(reference));
     let grid_golden = if pattern { golden.map(mk_grid) } else { None };
     let grid_alt = if pattern { altref.map(mk_grid) } else { None };
+    let target8 = if pattern {
+        crate::motion_search::narrow_samples(targets[0].samples())
+    } else {
+        Vec::new()
+    };
     let search_last = grid_last.as_ref().map(|g| crate::motion_search::Search {
+        target8: &target8,
         target: &targets[0],
         reference: g,
         range: tuning.pattern_range,
@@ -5952,6 +6135,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
         search_range,
         sub8x8,
         pattern_plan.as_ref(),
+        tuning.threads,
     );
 
     // Compound prediction needs a second reference *and* the §6.3.12
@@ -6130,6 +6314,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                         let px = (num8x8 * 8) as usize;
                         let py = (num8x8h * 8) as usize;
                         let ((dy, dx), int_sad, zero_sad) = crate::motion_search::Search {
+                            target8: &target8,
                             target: &targets[0],
                             reference: g,
                             range: tuning.pattern_range,
@@ -6674,10 +6859,12 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                         // the least full-leaf SSE (ties → EIGHTTAP); zero motion is
                         // kernel-invariant (phase 0 is the identity) and codes
                         // EIGHTTAP.
-                        let filt = elect_leaf_interp_filter(
+                        let mut work = work.borrow_mut();
+                        let (filt, predicted) = elect_leaf_interp_filter(
                             hdr,
                             targets,
                             &mut scratch3.borrow_mut(),
+                            &mut work.planes,
                             ref_planes,
                             second_planes,
                             ref_w,
@@ -6694,24 +6881,25 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                             bit_depth,
                         );
 
-                        let mut work = work.borrow_mut();
-                        predict_inter_leaf2(
-                            &mut work.planes,
-                            ref_planes,
-                            second_planes,
-                            ref_w,
-                            ref_h,
-                            r,
-                            c,
-                            subsize,
-                            choice.2,
-                            mi_cols,
-                            mi_rows,
-                            ssx,
-                            ssy,
-                            bit_depth,
-                            filt,
-                        );
+                        if !predicted {
+                            predict_inter_leaf2(
+                                &mut work.planes,
+                                ref_planes,
+                                second_planes,
+                                ref_w,
+                                ref_h,
+                                r,
+                                c,
+                                subsize,
+                                choice.2,
+                                mi_cols,
+                                mi_rows,
+                                ssx,
+                                ssy,
+                                bit_depth,
+                                filt,
+                            );
+                        }
                         // The prediction's luma error: what an intra
                         // prediction of the block has to come near.
                         let pred_sad = if want_intra {
@@ -6755,6 +6943,17 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                                 subsize,
                                 mi_cols,
                                 mi_rows,
+                                ssx,
+                                ssy,
+                            );
+                            // The prediction is kept aside: a block whose
+                            // residual turns out not to pay goes back to it.
+                            copy_leaf_region(
+                                &work.planes,
+                                &mut scratch3.borrow_mut(),
+                                r,
+                                c,
+                                subsize,
                                 ssx,
                                 ssy,
                             );
@@ -6826,22 +7025,14 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                                     }
                                 }
                                 token_rate = 0;
-                                predict_inter_leaf2(
+                                copy_leaf_region(
+                                    &scratch3.borrow(),
                                     &mut work.planes,
-                                    ref_planes,
-                                    second_planes,
-                                    ref_w,
-                                    ref_h,
                                     r,
                                     c,
                                     subsize,
-                                    choice.2,
-                                    mi_cols,
-                                    mi_rows,
                                     ssx,
                                     ssy,
-                                    bit_depth,
-                                    filt,
                                 );
                                 skip = true;
                             }

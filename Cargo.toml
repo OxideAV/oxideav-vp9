@@ -16,9 +16,19 @@ categories = ["multimedia::encoding", "multimedia::video"]
 [dependencies]
 oxideav-core = "0.1"
 
+[features]
+# Per-syntax-category bit accounting of decoded streams
+# (`examples/stream_stats.rs`). Off by default: a tool for studying
+# streams, slower to decode with.
+bit-accounting = []
+
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false }
 
 [[bench]]
 name = "encode"
 harness = false
+
+[[example]]
+name = "stream_stats"
+required-features = ["bit-accounting"]

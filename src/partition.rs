@@ -513,6 +513,7 @@ pub(crate) fn decode_partition_type(
     has_cols: bool,
     probs: &[u8; PARTITION_TYPES - 1],
 ) -> Result<u8, Error> {
+    acct!(PARTITION);
     match (has_rows, has_cols) {
         // §9.3.1 first arm — interior superblock: walk the full
         // partition_tree[ 6 ] with node2 = node.

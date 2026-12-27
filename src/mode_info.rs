@@ -301,6 +301,7 @@ pub(crate) fn read_skip(
     nb: NeighbourSkips,
     counts: &mut crate::prob_adapt::CountsNonCoef,
 ) -> Result<bool, Error> {
+    acct!(SKIP);
     if seg_feature_skip_active {
         // §6.4.8 hardwired arm — the `Skip` element is not present in
         // the syntax table on this path, so no §9.3.4 count.
@@ -330,6 +331,7 @@ pub(crate) fn read_segment_id(
     coder: &mut BoolCoder<'_>,
     tree_probs: &[u8; 7],
 ) -> Result<u8, Error> {
+    acct!(SEGMENT_ID);
     let value = tree_decode(coder, &SEGMENT_TREE, |node| tree_probs[node])?;
     // §9.3.1 lays the tree out so the leaves are `0..=7`; the §9.3.3
     // post-loop `-n` already returns the segment id directly.
@@ -414,6 +416,7 @@ pub(crate) fn read_tx_size(
     nb: NeighbourTxSizes,
     counts: &mut crate::prob_adapt::CountsNonCoef,
 ) -> Result<u32, Error> {
+    acct!(TX_SIZE);
     let max_tx_size = MAX_TXSIZE_LOOKUP[mi_size as usize];
     if allow_select && tx_mode == TxMode::TxModeSelect && mi_size >= BLOCK_8X8 {
         let ctx = tx_size_context(nb, max_tx_size);
@@ -909,6 +912,7 @@ pub(crate) fn default_intra_mode(
     abovemode: u8,
     leftmode: u8,
 ) -> Result<u8, Error> {
+    acct!(INTRA_MODE);
     debug_assert!((abovemode as usize) < INTRA_MODES);
     debug_assert!((leftmode as usize) < INTRA_MODES);
     let row = &KF_Y_MODE_PROBS[abovemode as usize][leftmode as usize];
@@ -923,6 +927,7 @@ pub(crate) fn default_intra_mode(
 /// `PredMode` integer (0..=9). `y_mode` is the §6.4.6 luma mode just
 /// decoded by [`default_intra_mode`].
 pub(crate) fn default_uv_mode(coder: &mut BoolCoder<'_>, y_mode: u8) -> Result<u8, Error> {
+    acct!(INTRA_MODE);
     debug_assert!((y_mode as usize) < INTRA_MODES);
     let row = &KF_UV_MODE_PROBS[y_mode as usize];
     let value = tree_decode(coder, &INTRA_MODE_TREE, |node| row[node])?;
@@ -1140,6 +1145,7 @@ pub(crate) fn intra_mode(
     mi_size: u8,
     counts: &mut crate::prob_adapt::CountsNonCoef,
 ) -> Result<u8, Error> {
+    acct!(INTRA_MODE);
     debug_assert!((mi_size as usize) < BLOCK_SIZES);
     let ctx = SIZE_GROUP_LOOKUP[mi_size as usize] as usize;
     let row = &y_mode_probs[ctx];
@@ -1160,6 +1166,7 @@ pub(crate) fn sub_intra_mode(
     y_mode_probs: &[[u8; INTRA_MODES - 1]; BLOCK_SIZE_GROUPS],
     counts: &mut crate::prob_adapt::CountsNonCoef,
 ) -> Result<u8, Error> {
+    acct!(INTRA_MODE);
     let row = &y_mode_probs[0];
     let value = tree_decode(coder, &INTRA_MODE_TREE, |node| row[node])?;
     // §9.3.4: counts_intra_mode[ ctx ][ syntax ] += 1 — `sub_intra_mode`
@@ -1183,6 +1190,7 @@ pub(crate) fn uv_mode(
     y_mode: u8,
     counts: &mut crate::prob_adapt::CountsNonCoef,
 ) -> Result<u8, Error> {
+    acct!(INTRA_MODE);
     debug_assert!((y_mode as usize) < INTRA_MODES);
     let row = &uv_mode_probs[y_mode as usize];
     let value = tree_decode(coder, &INTRA_MODE_TREE, |node| row[node])?;
@@ -1577,6 +1585,7 @@ pub(crate) fn read_seg_id_predicted(
     mi_row: u32,
     mi_col: u32,
 ) -> Result<bool, Error> {
+    acct!(SEGMENT_ID);
     let ctx = (seg_pred_ctx.left(mi_row) + seg_pred_ctx.above(mi_col)) as usize;
     debug_assert!(ctx <= 2, "seg_id_predicted ctx must be in 0..=2");
     let value = tree_decode(coder, &BINARY_TREE, |_| pred_prob[ctx])?;
@@ -2497,6 +2506,7 @@ pub(crate) fn read_ref_frames(
     comp_ref_prob: &[u8; REF_CONTEXTS],
     counts: &mut crate::prob_adapt::CountsNonCoef,
 ) -> Result<RefFramePair, Error> {
+    acct!(REF_FRAME);
     if seg_feature_ref_frame_active {
         // §6.4.17 override arm — no reference syntax elements present,
         // no §9.3.4 counts.
@@ -2610,6 +2620,7 @@ pub(crate) fn read_is_inter(
     nb: IsInterNeighbours,
     counts: &mut crate::prob_adapt::CountsNonCoef,
 ) -> Result<bool, Error> {
+    acct!(IS_INTER);
     if seg_feature_ref_frame_active {
         // §6.4.13 override arm — no `is_inter` element present, no count.
         return Ok(i32::from(segment_ref_frame_data) != INTRA_FRAME);
@@ -2906,6 +2917,7 @@ pub(crate) fn inter_block_mode_info<S: crate::mv_ref::MvCandidateSource>(
     let mut y_mode = if seg_feature_skip_active {
         ZEROMV
     } else if mi_size >= BLOCK_8X8 {
+        acct!(INTER_MODE);
         let inter_mode = tree_decode(coder, &INTER_MODE_TREE, |node| {
             inter_mode_probs[mode_ctx][node]
         })?;
@@ -2921,6 +2933,7 @@ pub(crate) fn inter_block_mode_info<S: crate::mv_ref::MvCandidateSource>(
     // interp_filter: switchable ⇒ tree read; else the frame-level value.
     let interp_filter = if interpolation_filter == SWITCHABLE {
         let ctx = interp_filter_context(interp_nb);
+        acct!(INTERP_FILTER);
         let value = tree_decode(coder, &INTERP_FILTER_TREE, |node| {
             interp_filter_probs[ctx][node]
         })?;
@@ -2950,6 +2963,7 @@ pub(crate) fn inter_block_mode_info<S: crate::mv_ref::MvCandidateSource>(
                 // but a SEG_LVL_SKIP block is by construction a single
                 // partition >= BLOCK_8X8, so the sub-8x8 loop is inter_mode
                 // -driven).
+                acct!(INTER_MODE);
                 let inter_mode = tree_decode(coder, &INTER_MODE_TREE, |node| {
                     inter_mode_probs[mode_ctx][node]
                 })?;

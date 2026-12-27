@@ -488,7 +488,22 @@
 
 use oxideav_core::RuntimeContext;
 
+/// Announces the syntax category of the symbols read next (cargo feature
+/// `bit-accounting`; expands to nothing without it).
+#[cfg(feature = "bit-accounting")]
+macro_rules! acct {
+    ($c:ident) => {
+        crate::bit_account::category(crate::bit_account::$c)
+    };
+}
+#[cfg(not(feature = "bit-accounting"))]
+macro_rules! acct {
+    ($c:ident) => {};
+}
+
 mod adaptive_filter_strength;
+#[cfg(feature = "bit-accounting")]
+pub mod bit_account;
 mod bitreader;
 mod block_inter_pred;
 mod block_writer;

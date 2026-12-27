@@ -276,6 +276,14 @@ impl LeafSink for BlockDecoder<'_> {
 }
 
 impl BlockDecoder<'_> {
+    /// Area of the block inside the frame, in 8x8 units.
+    #[cfg(feature = "bit-accounting")]
+    fn account_area(&self, r: u32, c: u32, subsize: u8) -> u32 {
+        let bw = u32::from(crate::partition::NUM_8X8_BLOCKS_WIDE_LOOKUP[subsize as usize]);
+        let bh = u32::from(crate::partition::NUM_8X8_BLOCKS_HIGH_LOOKUP[subsize as usize]);
+        bw.min(self.mi_cols.saturating_sub(c)) * bh.min(self.mi_rows.saturating_sub(r))
+    }
+
     /// §6.4.4 `decode_block( r, c, subsize )` — dispatches the §6.4.5
     /// intra-frame (keyframe) arm or the §6.4.11 inter-frame arm.
     fn decode_block(
@@ -388,6 +396,19 @@ impl BlockDecoder<'_> {
             &mut self.counts.noncoef,
         )?;
         mi.segment_id = segment_id;
+        #[cfg(feature = "bit-accounting")]
+        {
+            acct!(COEF);
+            crate::bit_account::block(
+                subsize,
+                self.account_area(r, c, subsize),
+                mi.skip,
+                mi.tx_size as u8,
+                [0, -1],
+                None,
+                0,
+            );
+        }
 
         // §6.4.4 lines 2403-2404: EobTotal = 0; residual( ).
         let eob_total = self.residual(coder, r, c, subsize, &mi, avail_u, avail_l)?;
@@ -769,6 +790,31 @@ impl BlockDecoder<'_> {
 
         let seg_pred_ctx = &mut self.inter.as_mut().unwrap().seg_pred_ctx;
         let mi = inter_frame_mode_info(coder, args, seg_pred_ctx, r, c, &mut self.counts.noncoef)?;
+        #[cfg(feature = "bit-accounting")]
+        {
+            acct!(COEF);
+            let area = self.account_area(r, c, subsize);
+            match mi.block {
+                Vp9InterFrameBlock::Inter(b) => crate::bit_account::block(
+                    subsize,
+                    area,
+                    mi.skip,
+                    mi.tx_size as u8,
+                    [b.ref_frame_0, b.ref_frame_1],
+                    (subsize >= 3).then(|| b.y_mode - 10),
+                    b.interp_filter,
+                ),
+                Vp9InterFrameBlock::Intra(_) => crate::bit_account::block(
+                    subsize,
+                    area,
+                    mi.skip,
+                    mi.tx_size as u8,
+                    [0, -1],
+                    None,
+                    0,
+                ),
+            }
+        }
 
         // Map the §6.4.11 products into the §6.4.4 fan-out + residual.
         let (ref_frame, is_inter, y_mode, interp_filter, block_mvs, sub_modes, uv_mode) =
@@ -3680,6 +3726,11 @@ impl Vp9SequenceDecoder {
             hdr.segmentation.abs_or_delta_update = st.persist_abs_or_delta;
         }
 
+        #[cfg(feature = "bit-accounting")]
+        {
+            crate::bit_account::begin_frame(&hdr, frame.len());
+            acct!(OTHER);
+        }
         let lossless = hdr.quantization.lossless;
         let ch_start = hdr.uncompressed_header_size_bytes;
         let ch_size = hdr.header_size_in_bytes as usize;

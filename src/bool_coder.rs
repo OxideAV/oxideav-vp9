@@ -129,6 +129,8 @@ impl<'a> BoolCoder<'a> {
             self.count -= shift as i32;
             self.consumed += u64::from(shift);
         }
+        #[cfg(feature = "bit-accounting")]
+        crate::bit_account::charge(p, bit);
         Ok(bit)
     }
 
@@ -161,6 +163,8 @@ impl<'a> BoolCoder<'a> {
         self.range <<= shift;
         self.count -= shift as i32;
         self.consumed += u64::from(shift);
+        #[cfg(feature = "bit-accounting")]
+        crate::bit_account::charge(p, u32::from(bit));
         u32::from(bit)
     }
 

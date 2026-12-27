@@ -323,6 +323,7 @@ pub(crate) fn assign_mv(
     allow_hp: bool,
     counts: &mut CountsNonCoef,
 ) -> Result<[[i32; 2]; 2], Error> {
+    acct!(MV);
     // Mv[ 1 ] = ZeroMv (set before the loop so a non-compound block
     // leaves slot 1 zero regardless of y_mode).
     let mut mv = [[0i32; 2], [0i32; 2]];

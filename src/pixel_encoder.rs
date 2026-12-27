@@ -5784,6 +5784,13 @@ impl EncTuning {
     /// [`crate::Vp9EncoderOptions::effort`]); a level above the ladder
     /// is its top level.
     pub fn for_effort(effort: u32) -> Self {
+        let trade = QTrade {
+            from_q: 50,
+            to_q: 90,
+            key_q_scale: (3, 5),
+            sad_lambda_div: 40,
+            mode_lambda: (1, 8),
+        };
         let base = Self {
             pattern_search: true,
             pattern_range: 64,
@@ -5810,16 +5817,19 @@ impl EncTuning {
             // Three of level 4's four decisions, phased in over the
             // quantizers where they cost no time: at fine quantizers
             // on noisy content they more than double the bytes a `q`
-            // produces (and the time with them), so up to 50 a level
-            // keeps its own values and from 90 on it has these
-            // (measured: ENGINEERING.md).
-            q_trade: Some(QTrade {
-                from_q: 50,
-                to_q: 90,
-                key_q_scale: (3, 5),
-                sad_lambda_div: 40,
-                mode_lambda: (1, 8),
-            }),
+            // produces (and the time with them), so up to `from_q` a
+            // level keeps its own values and from `to_q` on it has
+            // these (measured: ENGINEERING.md).
+            q_trade: Some(trade),
+        };
+        // Level 0 has the least time to spare on noisy content around
+        // `q = 100`: its phase-in starts later (measured).
+        let later = |from_q: u8| {
+            Some(QTrade {
+                from_q,
+                to_q: from_q + 40,
+                ..trade
+            })
         };
         match effort {
             0 => Self {
@@ -5832,6 +5842,7 @@ impl EncTuning {
                 // With two transform sizes to choose from, the bit
                 // estimate picks better than the exact rate (measured).
                 exact_rate: false,
+                q_trade: later(70),
                 ..base
             },
             // The exact rate is worth 2 % here and costs up to 40 %
@@ -5845,6 +5856,12 @@ impl EncTuning {
                 tx_search: TxSearch::All,
                 rd_merge: true,
                 intra_modes: 4,
+                // Level 2 keeps its own trade at every quantizer: with
+                // the exact rate the three cost more than its former
+                // time on noisy content at `q = 100`, and a later
+                // phase-in loses on one noisy clip or the other
+                // (measured).
+                q_trade: None,
                 ..base
             },
             3 => Self {
@@ -18664,16 +18681,22 @@ mod entropy_mirror_tests {
         );
     }
 
-    /// Levels 0–3 keep their own trade parameters up to `q = 50`, have
-    /// level 4's keyframe scale, vector price and block multiplier
-    /// from `q = 90` on (the keyframe at 0.6), and move from one to the
-    /// other in between; level 4 does not depend on `q`.
+    /// Levels 0, 1 and 3 keep their own trade parameters up to a
+    /// quantizer (50 at levels 1 and 3, 70 at level 0), have level 4's
+    /// vector price and block multiplier and a keyframe at 0.6 from 40
+    /// above it on, and move from one to the other in between; levels
+    /// 2 and 4 do not depend on `q`.
     #[test]
-    fn the_quantizer_trade_phases_in_between_50_and_90() {
+    fn the_quantizer_trade_phases_in_over_forty_quantizers() {
         let value = |f: (u64, u64)| f.0 as f64 / f.1 as f64;
-        for effort in 0..4u32 {
+        for effort in [0u32, 1, 3] {
             let own = EncTuning::for_effort(effort);
-            for q in [1u8, 30, 50] {
+            let from = [70u8, 50, 0, 50][effort as usize];
+            assert_eq!(
+                own.q_trade.map(|t| (t.from_q, t.to_q)),
+                Some((from, from + 40))
+            );
+            for q in [1u8, 30, from] {
                 let t = own.at_q(q);
                 assert_eq!(t.q_trade, None);
                 assert_eq!(t.key_q(q), (u32::from(q) * 3 / 4).max(1) as u8);
@@ -18681,14 +18704,14 @@ mod entropy_mirror_tests {
                 let (a, b) = (t.mode_lambda, own.mode_lambda);
                 assert_eq!(a.0 * b.1, b.0 * a.1, "effort {effort} q {q}");
             }
-            for q in [90u8, 140, 255] {
+            for q in [from + 40, 140, 255] {
                 let t = own.at_q(q);
                 assert_eq!(t.key_q(q), (u32::from(q) * 3 / 5) as u8);
                 assert_eq!(t.sad_lambda_div, 40);
                 assert_eq!(t.mode_lambda.0 * 8, t.mode_lambda.1);
             }
             let mut last = (0.75f64, 26u32, value(own.mode_lambda));
-            for q in 50..=90u8 {
+            for q in from..=from + 40 {
                 let t = own.at_q(q);
                 let now = (
                     f64::from(t.key_q_scale.0) / f64::from(t.key_q_scale.1),
@@ -18699,9 +18722,11 @@ mod entropy_mirror_tests {
                 last = now;
             }
         }
-        let top = EncTuning::for_effort(4);
-        assert_eq!(top.at_q(40), top);
-        assert_eq!(top.at_q(200), top);
+        for effort in [2u32, 4] {
+            let own = EncTuning::for_effort(effort);
+            assert_eq!(own.at_q(40), own);
+            assert_eq!(own.at_q(200), own);
+        }
     }
 
     /// The closed-loop keyframe plan is the same at every worker count

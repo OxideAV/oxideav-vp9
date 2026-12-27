@@ -652,11 +652,17 @@ No level is slower per frame than the same level of 0.0.16 on the
 clips below (level 3 is new; it is what took longer than the old
 level 2).
 
-**Threads.** Tile columns of an inter frame are planned side by side;
-a keyframe's superblock rows are planned as a wavefront (a superblock
-reads the reconstruction and modes of its left, above and above-left
-neighbours, so each row runs one superblock behind the row above). The
-bytes are the same at every count.
+**Threads.** Keyframes and inter frames are both planned as a
+wavefront over superblock rows: a superblock reads the reconstruction
+(intra prediction) and the per-MI state (motion-vector candidates) of
+its left, above and above-left neighbours only, so each row runs one
+superblock behind the row above, on as many workers as the budget
+allows, whatever the tile layout. Every superblock sees exactly what
+the serial raster order shows it, and the bytes are the same at every
+count (pinned on frames several superblock rows tall at every effort).
+The motion-based plan, the two bitstream assemblies and the
+loop-filter election of a frame still run on one thread, which is
+what bounds the scaling below.
 
 **Measured** (one thread unless stated; Apple-silicon development
 machine shared with other builds, so times vary by about ±10 % between
@@ -736,8 +742,26 @@ and the clip's BD-rate to **−16.5 %** against the same encoder without
 them, measured with the exact-rate decisions of effort 2 (on the four
 clips above they are worth 0–2 %).
 
-1280x720 on four threads (two tile columns): 49 ms per frame against
-84 on one (0.0.16: 62 against 96), same bytes.
+Wall milliseconds per frame at 1 / 2 / 4 / 8 threads, default effort,
+q = 100, least of three runs (`mandelbrot`, 30 frames at 1280x720 and 8
+at 1920x1080; the black-box encoder with `-row-mt 1 -tile-columns 2`
+at `-crf 30`, its times including process start):
+
+| | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| 1280x720, before the wavefront (tile columns only) | 92 | 62 | 61 | 60 |
+| 1280x720, now | 89 | 57 | 44 | 41 |
+| 1280x720, black-box | 63 | 36 | 24 | 20 |
+| 1920x1080, before | 195 | 121 | 93 | 88 |
+| 1920x1080, now | 186 | 116 | 89 | 76 |
+| 1920x1080, black-box | 101 | 58 | 37 | 30 |
+
+At 448x256 (four superblock rows) effort 1 goes from 13.6 to 8.7 ms
+per frame on three or more threads. About two cores' worth of the
+budget is used at 720p: the serial stages are about a seventh of a
+frame's single-thread time (a quarter of the wall time on four
+threads), and a row with expensive superblocks holds back the rows
+below it.
 
 The decoder is not touched by any of this (1280x720 black-box stream,
 60 frames, serial: 226–230 frames per second before and after).
@@ -791,16 +815,25 @@ black-box tool on this machine; it stays covered by the staged
 
 **What the encoder still lacks** against the black-box encoder's
 remaining 11–30 % at equal PSNR (22 % on average at the default
-effort): rectangular partitions (the planner
-and the leaf coder work on square blocks), per-frame quantizer
+effort): per-frame quantizer
 modulation that pays on every kind of content (the periodic boosted
 frame tried here does not), hidden alt-ref frames on this streaming
 path (the batch [`encode_vp9_lossy_sequence_with`] entries have them),
 mode and reference syntax priced from the probability bank rather
 than from fixed bit estimates, below-8x8 intra blocks, and a motion
-search that scores by transformed error. Speed: inter frames of a
-single-tile-column stream are planned on one thread (only keyframes
-and tile columns spread over the budget).
+search that scores by transformed error. Speed: the motion-based
+plan, the bitstream assembly and the loop-filter election are serial,
+and the single-thread time at 720p and above is 1.4–1.9 times the
+black-box encoder's.
+
+**Rectangular partitions** are implemented in the partition search
+(the leaf planner, the transform-size election and the error measures
+take any block shape; `EncTuning::rd_rect` tries the two-half
+partitions where two neighbouring quadrants agree, wherever a block
+was split in four, or at every searched node) and decode exactly, but
+they are **off at every effort**: on the four 448x256 clips they
+change the rate by +0.2 % / 0.0 % / 0.0 % for the three gates, the
+last at 20 % more time.
 
 ### Framework registry (round 445)
 

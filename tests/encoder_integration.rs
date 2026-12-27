@@ -395,11 +395,11 @@ fn encode_wide(
     out
 }
 
-/// A frame several superblock rows tall: the keyframe plan (a
-/// wavefront over superblock rows, each superblock predicted from the
-/// reconstruction of its neighbours) and the inter frames code the
-/// same bytes at every thread count and every effort, for one tile
-/// column and for two.
+/// A frame several superblock rows tall: the keyframe plan and the
+/// inter frames (both planned as a wavefront over superblock rows,
+/// each superblock reading the reconstruction and motion of its
+/// decoded neighbours) code the same bytes at every thread count and
+/// every effort, for one tile column and for two.
 #[test]
 fn tall_frames_code_the_same_bytes_at_every_thread_count() {
     // 4 x 4 superblocks with a partial last row and column, and a

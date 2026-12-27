@@ -37,6 +37,12 @@ All notable changes to `oxideav-vp9` are recorded here.
     frame's level, and its result is written by re-serialising the
     uncompressed header alone.
 
+  - `threads`: inter frames are planned as a wavefront over superblock
+    rows (keyframes already were), whatever the tile layout, with
+    identical bytes at every count: 1280x720 on four threads 61 → 44 ms
+    per frame, 448x256 13.6 → 8.7 ms. Serial output and serial time are
+    unchanged.
+
 ### Added
 
 - Encoder `effort=3` (`Vp9EncoderOptions::with_effort(3)`): the three

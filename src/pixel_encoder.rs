@@ -4621,6 +4621,7 @@ fn select_inter_leaf_tx_rd(
 
     let bd8 = bit_depth as u8;
     let num8x8 = u32::from(NUM_8X8_BLOCKS_WIDE_LOOKUP[mi_size as usize]);
+    let num8x8h = u32::from(crate::partition::NUM_8X8_BLOCKS_HIGH_LOOKUP[mi_size as usize]);
     let max_tx = MAX_TXSIZE_LOOKUP[mi_size as usize];
 
     let mut best: Option<(u64, u32, Vec<LeafTokenBlock>, bool, bool)> = None;
@@ -4648,7 +4649,7 @@ fn select_inter_leaf_tx_rd(
             let maxy = (mi_rows * 8) >> u32::from(sub_y);
             let n0 = 4u32 << tx_sz;
             let region_w = (num8x8 * 8) >> u32::from(sub_x);
-            let region_h = (num8x8 * 8) >> u32::from(sub_y);
+            let region_h = (num8x8h * 8) >> u32::from(sub_y);
             let dc_q = get_dc_quant(plane, seg, quant, segment_id, bd8);
             let ac_q = get_ac_quant(plane, seg, quant, segment_id, bd8);
             let mut sy = base_y;
@@ -4855,7 +4856,9 @@ fn leaf_sse(
         let maxx = ((mi_cols * 8) >> u32::from(sub_x)) as usize;
         let maxy = ((mi_rows * 8) >> u32::from(sub_y)) as usize;
         let region_w = ((num8x8 * 8) >> u32::from(sub_x)) as usize;
-        let region_h = ((num8x8 * 8) >> u32::from(sub_y)) as usize;
+        let region_h = ((u32::from(crate::partition::NUM_8X8_BLOCKS_HIGH_LOOKUP[mi_size as usize])
+            * 8)
+            >> u32::from(sub_y)) as usize;
         for i in 0..region_h {
             for j in 0..region_w {
                 let (x, y) = (base_x + j, base_y + i);
@@ -4887,8 +4890,9 @@ fn leaf_luma_sad(
     let maxx = (mi_cols * 8) as usize;
     let maxy = (mi_rows * 8) as usize;
     let region = (num8x8 * 8) as usize;
+    let region_h = usize::from(crate::partition::NUM_8X8_BLOCKS_HIGH_LOOKUP[mi_size as usize]) * 8;
     let mut sad = 0u64;
-    for i in 0..region {
+    for i in 0..region_h {
         for j in 0..region {
             let (x, y) = (base_x + j, base_y + i);
             if x < maxx && y < maxy {
@@ -4922,7 +4926,8 @@ fn leaf_contains(
     let base_x = (c * 8) >> u32::from(sub_x);
     let base_y = (r * 8) >> u32::from(sub_y);
     let region_w = (num8x8 * 8) >> u32::from(sub_x);
-    let region_h = (num8x8 * 8) >> u32::from(sub_y);
+    let region_h = (u32::from(crate::partition::NUM_8X8_BLOCKS_HIGH_LOOKUP[mi_size as usize]) * 8)
+        >> u32::from(sub_y);
     sx >= base_x && sx < base_x + region_w && sy >= base_y && sy < base_y + region_h
 }
 
@@ -5378,6 +5383,10 @@ pub(crate) struct EncTuning {
     /// The partition search also tries a node the motion-based plan
     /// split into four whole quadrants as one block.
     pub rd_merge: bool,
+    /// Rectangular (two-half) partitions in the partition search: 0
+    /// never, 1 where two neighbouring quadrants of a four-way split
+    /// chose the same motion, 2 wherever a block was split into four.
+    pub rd_rect: u8,
     /// The partition search also tries a block that needs a residual
     /// as an intra block (predicted from its decoded neighbours in
     /// the same frame).
@@ -5480,6 +5489,7 @@ impl EncTuning {
         rd_depth: None,
         rd_modes: 1,
         rd_merge: false,
+        rd_rect: 0,
         inter_intra: false,
         subpel_cross: false,
         intra_modes: 1,
@@ -5511,6 +5521,7 @@ impl EncTuning {
             rd_depth: Some(3),
             rd_modes: 1,
             rd_merge: false,
+            rd_rect: 0,
             inter_intra: true,
             subpel_cross: true,
             intra_modes: 2,
@@ -5918,8 +5929,12 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
     // byte-identical to the whole-frame pass.
     let run_pass = |tile: Option<(u32, u32)>,
                     seg_election: Option<&SegElection<'_>>,
-                    driver: &crate::frame_writer::FrameEntropy<'_>|
+                    driver: &crate::frame_writer::FrameEntropy<'_>,
+                    wave: Option<&InterWave>|
      -> Result<InterPass, Error> {
+        // A wavefront worker always runs the partition search (at
+        // depth 0 it follows the motion-based plan exactly).
+        let rd_depth = tuning.rd_depth.or(wave.map(|_| 0));
         let work = RefCell::new(ReconState::new(mi_cols, mi_rows, ssx, ssy, bit_depth));
         let token_cache: RefCell<std::collections::HashMap<(usize, u32, u32), Vec<i64>>> =
             RefCell::new(std::collections::HashMap::new());
@@ -5928,8 +5943,9 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
         // The cost of the leaf the planner returned last (rate-distortion
         // search only).
         let last_cost: std::cell::Cell<Option<u64>> = std::cell::Cell::new(None);
-        let want_cost = pattern && seg_election.is_none() && tuning.rd_depth.is_some();
-        let want_intra = want_cost && tuning.inter_intra && rdoq_model.is_some();
+        let want_cost = pattern && seg_election.is_none() && rd_depth.is_some();
+        let want_intra =
+            want_cost && tuning.rd_depth.is_some() && tuning.inter_intra && rdoq_model.is_some();
         let intra_planner = rdoq_model.as_ref().filter(|_| want_intra).map(|model| {
             let bd8 = hdr.color_config.bit_depth;
             let q = |plane: usize| {
@@ -6001,6 +6017,8 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                 let max_tx = MAX_TXSIZE_LOOKUP[subsize as usize];
                 let num8x8 =
                     u32::from(crate::partition::NUM_8X8_BLOCKS_WIDE_LOOKUP[subsize as usize]);
+                let num8x8h =
+                    u32::from(crate::partition::NUM_8X8_BLOCKS_HIGH_LOOKUP[subsize as usize]);
                 // §6.4.4 / §6.5: the candidate scans clamp their column
                 // window to the leaf's tile (identity on single-tile
                 // frames).
@@ -6051,6 +6069,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                         let full = |m: [i32; 2]| ((m[0] + 4) >> 3, (m[1] + 4) >> 3);
                         let hint = hints.get(&(r, c)).copied().unwrap_or((0, 0));
                         let px = (num8x8 * 8) as usize;
+                        let py = (num8x8h * 8) as usize;
                         let ((dy, dx), int_sad, zero_sad) = crate::motion_search::Search {
                             target: &targets[0],
                             reference: g,
@@ -6061,14 +6080,14 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                             (c * 8) as i32,
                             (r * 8) as i32,
                             px,
-                            px,
+                            py,
                             &[hint, full(nearest), full(near)],
                             full(nearest),
                         );
                         let lam = u64::from(pattern_lambda);
                         let ref_bits: u64 = if ref_frame == LAST_FRAME { 0 } else { 2 };
                         let zero_cost = zero_sad + lam * (1 + ref_bits);
-                        let area = (px * px) as u64;
+                        let area = (px * py) as u64;
                         if 2 * zero_sad <= area {
                             // The co-located block already matches to half
                             // a grey level per sample.
@@ -6823,7 +6842,10 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                                  keys: &[(usize, u32, u32)],
                                  pred_sad: u64|
                  -> (InterTreeLeaf, u64) {
-                    let Some(intra) = intra_planner.as_ref().filter(|_| !leaf.skip) else {
+                    let Some(intra) = intra_planner
+                        .as_ref()
+                        .filter(|_| !leaf.skip && num8x8 == num8x8h)
+                    else {
                         return (leaf, cost);
                     };
                     let mut intra = intra.borrow_mut();
@@ -6834,7 +6856,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                             (c as usize * 8) >> sx,
                             (r as usize * 8) >> sy,
                             (num8x8 as usize * 8) >> sx,
-                            (num8x8 as usize * 8) >> sy,
+                            (num8x8h as usize * 8) >> sy,
                         )
                     };
                     let mut kept: [Vec<u16>; 3] = std::mem::take(&mut intra.held);
@@ -6931,7 +6953,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                         (c as usize * 8) >> sx,
                         (r as usize * 8) >> sy,
                         (num8x8 as usize * 8) >> sx,
-                        (num8x8 as usize * 8) >> sy,
+                        (num8x8h as usize * 8) >> sy,
                     )
                 };
                 type Kept = (InterTreeLeaf, u64, KeyedLevels, [Vec<u16>; 3], u64);
@@ -7029,7 +7051,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
             prev_frame_mvs: prev_frame_mvs.cloned(),
         };
         if let (true, Some(model)) = (
-            pattern && seg_election.is_none() && tuning.rd_depth.is_some(),
+            pattern && seg_election.is_none() && rd_depth.is_some(),
             rdoq_model.as_ref(),
         ) {
             drop(cached_planner);
@@ -7057,19 +7079,78 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                     0,
                     hdr.color_config.bit_depth,
                 )),
-                depth: tuning.rd_depth.unwrap_or(0),
+                depth: rd_depth.unwrap_or(0),
                 merge: tuning.rd_merge,
+                rect: tuning.rd_rect,
                 saved: Default::default(),
             };
             let mut leaves = std::collections::HashMap::new();
             let mut tokens = std::collections::HashMap::new();
             let mut parts = std::collections::HashMap::new();
-            for r in (0..mi_rows).step_by(8) {
-                for c in (cs..ce).step_by(8) {
-                    let sub = tree.node(r, c, crate::residual::BLOCK_64X64, None);
-                    leaves.extend(sub.leaves);
-                    tokens.extend(sub.tokens);
-                    parts.extend(sub.partitions);
+            if let Some(wave) = wave {
+                // Superblock rows as a wavefront: a superblock reads
+                // the reconstruction (intra blocks) and the per-MI
+                // state (motion-vector candidates) of its left, above
+                // and above-left neighbours only, so a row runs one
+                // superblock behind the row above. Every superblock
+                // sees exactly what the serial raster order shows it.
+                let sb_rows = mi_rows.div_ceil(8) as usize;
+                let sb_cols = mi_cols.div_ceil(8) as usize;
+                let mut guard = wave.shared.lock().expect("wavefront state");
+                while let Some(sr) = (0..sb_rows).find(|&r| !guard.taken[r]) {
+                    guard.taken[sr] = true;
+                    for sc in 0..sb_cols {
+                        while sr > 0 && guard.done[sr - 1] < (sc + 1).min(sb_cols) {
+                            guard = wave.wake.wait(guard).expect("wavefront state");
+                        }
+                        if sr > 0 {
+                            let g = &*guard;
+                            copy_sb_borders(&g.recon, &mut work.borrow_mut(), sr, sc, ssx, ssy);
+                            let c0 = (sc * 8).saturating_sub(8) as u32;
+                            let c1 = ((sc * 8 + 16) as u32).min(mi_cols);
+                            copy_state_cells(
+                                &g.state,
+                                &mut tree.state,
+                                (sr * 8 - 8) as u32..(sr * 8) as u32,
+                                c0..c1,
+                            );
+                        }
+                        drop(guard);
+                        let sub = tree.node(
+                            (sr * 8) as u32,
+                            (sc * 8) as u32,
+                            crate::residual::BLOCK_64X64,
+                            None,
+                        );
+                        leaves.extend(sub.leaves);
+                        tokens.extend(sub.tokens);
+                        parts.extend(sub.partitions);
+                        guard = wave.shared.lock().expect("wavefront state");
+                        {
+                            let g = &mut *guard;
+                            copy_sb(&work.borrow(), &mut g.recon, sr, sc, ssx, ssy);
+                            let r1 = ((sr * 8 + 8) as u32).min(mi_rows);
+                            let c1 = ((sc * 8 + 8) as u32).min(mi_cols);
+                            copy_state_cells(
+                                &tree.state,
+                                &mut g.state,
+                                (sr * 8) as u32..r1,
+                                (sc * 8) as u32..c1,
+                            );
+                            g.done[sr] = sc + 1;
+                        }
+                        wave.wake.notify_all();
+                    }
+                }
+                drop(guard);
+            } else {
+                for r in (0..mi_rows).step_by(8) {
+                    for c in (cs..ce).step_by(8) {
+                        let sub = tree.node(r, c, crate::residual::BLOCK_64X64, None);
+                        leaves.extend(sub.leaves);
+                        tokens.extend(sub.tokens);
+                        parts.extend(sub.partitions);
+                    }
                 }
             }
             drop(tree);
@@ -7112,7 +7193,45 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
     let tile_cols = 1usize << tile_cols_log2;
     let workers = tuning.threads.min(tile_cols);
     let mut rd_partitions: Option<InterPartitionMap> = None;
-    let (leaves, tokens, recon, mut first) = if workers > 1 && seg_election.is_none() {
+    let wave_workers = tuning.threads.min(mi_rows.div_ceil(8) as usize);
+    let (leaves, tokens, recon, mut first) = if wave_workers > 1
+        && seg_election.is_none()
+        && pattern
+        && rdoq_model.is_some()
+    {
+        // Superblock rows of the whole frame as a wavefront.
+        let sb_rows = mi_rows.div_ceil(8) as usize;
+        let wave = InterWave {
+            shared: std::sync::Mutex::new(InterWaveShared {
+                recon: ReconState::new(mi_cols, mi_rows, ssx, ssy, bit_depth),
+                state: crate::decode_block::Vp9FrameState::new(mi_rows, mi_cols),
+                done: vec![0; sb_rows],
+                taken: vec![false; sb_rows],
+            }),
+            wake: std::sync::Condvar::new(),
+        };
+        let passes: Vec<Result<InterPass, Error>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..wave_workers)
+                .map(|_| scope.spawn(|| run_pass(None, None, &driver, Some(&wave))))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("wavefront worker panicked"))
+                .collect()
+        });
+        let mut leaves = std::collections::HashMap::new();
+        let mut tokens = std::collections::HashMap::new();
+        let mut parts = std::collections::HashMap::new();
+        for pass in passes {
+            let pass = pass?;
+            leaves.extend(pass.leaves);
+            tokens.extend(pass.tokens);
+            parts.extend(pass.partitions.unwrap_or_default());
+        }
+        rd_partitions = Some(parts);
+        let recon = wave.shared.into_inner().expect("wavefront state").recon;
+        (leaves, tokens, recon, None)
+    } else if workers > 1 && seg_election.is_none() {
         // One pass per tile column, `workers` at a time.
         let next = std::sync::atomic::AtomicUsize::new(0);
         let mut passes: Vec<(usize, Result<InterPass, Error>)> = std::thread::scope(|scope| {
@@ -7135,7 +7254,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                                 mi_cols,
                                 tile_cols_log2,
                             );
-                            out.push((t, run_pass(Some((cs, ce)), None, &driver), cs, ce));
+                            out.push((t, run_pass(Some((cs, ce)), None, &driver, None), cs, ce));
                         }
                         out
                     })
@@ -7173,7 +7292,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
         }
         (leaves, tokens, recon, None)
     } else {
-        let pass = run_pass(None, seg_election, &driver)?;
+        let pass = run_pass(None, seg_election, &driver, None)?;
         rd_partitions = pass.partitions;
         (pass.leaves, pass.tokens, pass.recon, pass.first)
     };
@@ -7261,6 +7380,96 @@ type KeyedLevels = Vec<((usize, u32, u32), Vec<i64>)>;
 
 /// Quantised levels per transform block, keyed `(plane, x, y)`.
 type TokenCache = std::collections::HashMap<(usize, u32, u32), Vec<i64>>;
+
+/// What the wavefront workers of an inter frame share: the
+/// reconstruction and per-MI state of every finished superblock, and
+/// how far each superblock row has got.
+struct InterWaveShared {
+    recon: ReconState,
+    state: crate::decode_block::Vp9FrameState,
+    done: Vec<usize>,
+    taken: Vec<bool>,
+}
+
+/// [`InterWaveShared`] with its lock and wake-up.
+struct InterWave {
+    shared: std::sync::Mutex<InterWaveShared>,
+    wake: std::sync::Condvar,
+}
+
+/// Copy the samples superblock `(sr, sc)` reads from its neighbours —
+/// the row above it (from the above-left corner to the end of the
+/// superblock above-right) and the column to its left.
+fn copy_sb_borders(
+    from: &ReconState,
+    to: &mut ReconState,
+    sr: usize,
+    sc: usize,
+    ssx: bool,
+    ssy: bool,
+) {
+    for plane in 0..3 {
+        let (sx, sy) = (usize::from(plane > 0 && ssx), usize::from(plane > 0 && ssy));
+        let (x0, y0) = ((sc * 64) >> sx, (sr * 64) >> sy);
+        let (w, h) = (64 >> sx, 64 >> sy);
+        let pw = from.planes[plane].width();
+        let ph = from.planes[plane].samples().len() / pw;
+        let (src, dst) = (from.planes[plane].samples(), to.planes[plane].samples_mut());
+        if y0 > 0 {
+            let xa = x0.saturating_sub(1);
+            let xb = (x0 + 2 * w).min(pw);
+            let at = (y0 - 1) * pw;
+            dst[at + xa..at + xb].copy_from_slice(&src[at + xa..at + xb]);
+        }
+        if x0 > 0 {
+            for y in y0..(y0 + h).min(ph) {
+                dst[y * pw + x0 - 1] = src[y * pw + x0 - 1];
+            }
+        }
+    }
+}
+
+/// Copy the samples of superblock `(sr, sc)`.
+fn copy_sb(from: &ReconState, to: &mut ReconState, sr: usize, sc: usize, ssx: bool, ssy: bool) {
+    for plane in 0..3 {
+        let (sx, sy) = (usize::from(plane > 0 && ssx), usize::from(plane > 0 && ssy));
+        let (x0, y0) = ((sc * 64) >> sx, (sr * 64) >> sy);
+        let pw = from.planes[plane].width();
+        let ph = from.planes[plane].samples().len() / pw;
+        let (xb, yb) = ((x0 + (64 >> sx)).min(pw), (y0 + (64 >> sy)).min(ph));
+        let (src, dst) = (from.planes[plane].samples(), to.planes[plane].samples_mut());
+        for y in y0..yb {
+            dst[y * pw + x0..y * pw + xb].copy_from_slice(&src[y * pw + x0..y * pw + xb]);
+        }
+    }
+}
+
+/// Copy the §6.4.4 per-MI values of the cells `rows x cols`.
+fn copy_state_cells(
+    from: &crate::decode_block::Vp9FrameState,
+    to: &mut crate::decode_block::Vp9FrameState,
+    rows: std::ops::Range<u32>,
+    cols: std::ops::Range<u32>,
+) {
+    let mc = from.mi_cols as usize;
+    for r in rows {
+        let a = r as usize * mc + cols.start as usize;
+        let b = r as usize * mc + cols.end as usize;
+        if a >= b {
+            continue;
+        }
+        to.skips[a..b].copy_from_slice(&from.skips[a..b]);
+        to.tx_sizes[a..b].copy_from_slice(&from.tx_sizes[a..b]);
+        to.mi_sizes[a..b].copy_from_slice(&from.mi_sizes[a..b]);
+        to.y_modes[a..b].copy_from_slice(&from.y_modes[a..b]);
+        to.segment_ids[a..b].copy_from_slice(&from.segment_ids[a..b]);
+        to.interp_filters[a..b].copy_from_slice(&from.interp_filters[a..b]);
+        to.ref_frames[2 * a..2 * b].copy_from_slice(&from.ref_frames[2 * a..2 * b]);
+        to.mvs[2 * a..2 * b].copy_from_slice(&from.mvs[2 * a..2 * b]);
+        to.sub_mvs[8 * a..8 * b].copy_from_slice(&from.sub_mvs[8 * a..8 * b]);
+        to.sub_modes[4 * a..4 * b].copy_from_slice(&from.sub_modes[4 * a..4 * b]);
+    }
+}
 
 /// A decided subtree of the rate-distortion partition search of an
 /// inter frame.
@@ -7426,6 +7635,9 @@ struct RdTree<'a, 'p> {
     depth: u32,
     /// Whether a node the prior split into four leaves is tried whole.
     merge: bool,
+    /// Rectangular halves: 0 never, 1 where quadrant pairs agree, 2
+    /// wherever the search split a block into four.
+    rect: u8,
     saved: [[Vec<u16>; 3]; 5],
 }
 
@@ -7455,6 +7667,17 @@ impl RdTree<'_, '_> {
     }
 
     fn rect(&self, r: u32, c: u32, n8: u32, plane: usize) -> (usize, usize, usize, usize) {
+        self.rect_wh(r, c, n8, n8, plane)
+    }
+
+    fn rect_wh(
+        &self,
+        r: u32,
+        c: u32,
+        n8: u32,
+        n8h: u32,
+        plane: usize,
+    ) -> (usize, usize, usize, usize) {
         let (sx, sy) = (
             usize::from(plane > 0 && self.ssx),
             usize::from(plane > 0 && self.ssy),
@@ -7463,7 +7686,7 @@ impl RdTree<'_, '_> {
             (c as usize * 8) >> sx,
             (r as usize * 8) >> sy,
             (n8 as usize * 8) >> sx,
-            (n8 as usize * 8) >> sy,
+            (n8h as usize * 8) >> sy,
         )
     }
 
@@ -7488,7 +7711,8 @@ impl RdTree<'_, '_> {
                     get_uv_tx_size(leaf.tx_size, subsize, self.ssx, self.ssy)
                 };
                 let n8 = u32::from(crate::partition::NUM_8X8_BLOCKS_WIDE_LOOKUP[bsize as usize]);
-                let (x0, y0, w, h) = self.rect(r, c, n8, plane);
+                let n8h = u32::from(crate::partition::NUM_8X8_BLOCKS_HIGH_LOOKUP[bsize as usize]);
+                let (x0, y0, w, h) = self.rect_wh(r, c, n8, n8h, plane);
                 let n0 = 4usize << tx_sz;
                 let mut y = y0;
                 while y < y0 + h {
@@ -7617,20 +7841,96 @@ impl RdTree<'_, '_> {
             }
             split
         };
-        match whole {
-            Some(w) if w.cost <= split.cost => {
-                for plane in 0..3 {
-                    let (x, y, ww, h) = self.rect(r, c, n8, plane);
-                    let buf = std::mem::take(&mut self.saved[depth][plane]);
-                    restore_region(&mut self.work.borrow_mut().planes[plane], x, y, ww, h, &buf);
-                    self.saved[depth][plane] = buf;
+        // The best alternative so far; `live` when its samples and
+        // state are the ones in place (else its samples are in
+        // `saved[ depth ]`).
+        let had_whole = whole.is_some();
+        let (mut best, mut live) = match whole {
+            Some(w) if w.cost <= split.cost => (w, false),
+            _ => (split, true),
+        };
+        // Two halves instead of four quadrants: tried where the search
+        // ran (inside a block of the plan) and split it into four
+        // blocks — when two neighbouring quadrants chose the same
+        // motion (`rect == 1`), or always (`rect == 2`).
+        if self.rect > 0
+            && had_whole
+            && bsize > B8
+            && ((live && best.leaves.len() == 4) || self.rect >= 3)
+        {
+            use crate::partition::{PARTITION_HORZ, PARTITION_VERT};
+            let quad = SUBSIZE_LOOKUP[PARTITION_SPLIT as usize][bsize as usize];
+            let l: Vec<crate::frame_writer::InterTreeLeaf> =
+                best.leaves.iter().map(|x| x.1).collect();
+            let plain = l.len() == 4
+                && l.iter().all(|x| {
+                    x.mi_size == quad
+                        && x.sub.is_none()
+                        && x.ref_frame[0] > crate::mode_info::INTRA_FRAME
+                });
+            let same = |a: usize, b: usize| {
+                l.len() == 4 && l[a].ref_frame == l[b].ref_frame && l[a].mv == l[b].mv
+            };
+            let any_coded = l.iter().any(|x| !x.skip);
+            let (horz, vert) = if self.rect >= 3 {
+                (true, true)
+            } else if !plain {
+                (false, false)
+            } else if self.rect >= 2 {
+                (any_coded, any_coded)
+            } else {
+                let h = same(0, 1) && same(2, 3);
+                let v = same(0, 2) && same(1, 3);
+                (h && !v, v && !h)
+            };
+            for (on, partition, second) in [
+                (horz, PARTITION_HORZ, (half, 0)),
+                (vert, PARTITION_VERT, (0, half)),
+            ] {
+                if !on {
+                    continue;
+                }
+                if live {
+                    for plane in 0..3 {
+                        let (x, y, w, h) = self.rect(r, c, n8, plane);
+                        let mut buf = std::mem::take(&mut self.saved[depth][plane]);
+                        save_region(&self.work.borrow().planes[plane], x, y, w, h, &mut buf);
+                        self.saved[depth][plane] = buf;
+                    }
+                    live = false;
                 }
                 self.clear_state(r, c, n8);
-                apply_inter_leaf(&mut self.state, r, c, &w.leaves[0].1);
-                w
+                let subsize = SUBSIZE_LOOKUP[partition as usize][bsize as usize];
+                let mut alt = RdSubtree {
+                    cost: self.bit * Self::PARTITION_BITS,
+                    partitions: vec![((r, c, bsize), partition)],
+                    ..RdSubtree::default()
+                };
+                for (dr, dc) in [(0, 0), second] {
+                    let leaf = self.leaf(r + dr, c + dc, subsize);
+                    alt.cost += leaf.cost;
+                    alt.leaves.extend(leaf.leaves);
+                    alt.tokens.extend(leaf.tokens);
+                }
+                if alt.cost < best.cost {
+                    best = alt;
+                    live = true;
+                }
             }
-            _ => split,
         }
+        if !live {
+            for plane in 0..3 {
+                let (x, y, ww, h) = self.rect(r, c, n8, plane);
+                let buf = std::mem::take(&mut self.saved[depth][plane]);
+                restore_region(&mut self.work.borrow_mut().planes[plane], x, y, ww, h, &buf);
+                self.saved[depth][plane] = buf;
+            }
+            self.clear_state(r, c, n8);
+            for ((lr, lc), leaf) in &best.leaves {
+                apply_inter_leaf(&mut self.state, *lr, *lc, leaf);
+            }
+        }
+        best
     }
 }
 
@@ -17641,6 +17941,72 @@ mod entropy_mirror_tests {
             mixed[2],
             plain[2]
         );
+    }
+
+    /// Rectangular (two-half) partitions in the partition search —
+    /// measured to buy nothing on the test clips and so not part of
+    /// any effort level — still code streams the decoder reconstructs
+    /// exactly, and are chosen somewhere on content with a straight
+    /// moving edge.
+    #[test]
+    fn rectangular_partitions_decode_to_the_encoder_reconstruction() {
+        let (w, h) = (128usize, 128usize);
+        let scene = |k: usize| -> Vec<u8> {
+            let mut px = Vec::with_capacity(w * h * 3 / 2);
+            let mut seed = 0x1234_5678_u32.wrapping_mul(k as u32 + 3);
+            for y in 0..h {
+                for x in 0..w {
+                    // The upper half pans right, the lower half left.
+                    let sx = if y % 64 < 32 {
+                        x + 3 * k
+                    } else {
+                        x + 400 - 2 * k
+                    };
+                    let v = 120.0 + 70.0 * (sx as f64 / 7.0).sin() + 30.0 * (y as f64 / 5.0).cos();
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    px.push((v as i32 + (seed >> 29) as i32).clamp(0, 255) as u8);
+                }
+            }
+            px.resize(w * h * 3 / 2, 128);
+            px
+        };
+        let fmt = LossyFormat::YUV420_8;
+        let run = |rd_rect: u8| -> Vec<Vec<u8>> {
+            let mut enc = LossyGopEncoder::new(w as u32, h as u32, 60, fmt, ChainModel::Adaptive)
+                .expect("enc")
+                .with_tuning(EncTuning {
+                    rd_rect,
+                    ..EncTuning::for_effort(2)
+                });
+            let mut dec = Vp9SequenceDecoder::new();
+            let mut packets = Vec::new();
+            for k in 0..4 {
+                let src = scene(k);
+                let pkt = enc
+                    .push(&padded_targets_from_u8(&src, w as u32, h as u32, fmt))
+                    .expect("push");
+                let out = dec.push_frame(&pkt).expect("decode").expect("shown");
+                let recon = enc.prev_recon.as_ref().expect("recon");
+                for y in 0..h {
+                    for x in 0..w {
+                        assert_eq!(
+                            i32::from(out.y[y * w + x]),
+                            recon.planes[0].get(x, y),
+                            "rect {rd_rect} frame {k} ({x}, {y})"
+                        );
+                    }
+                }
+                packets.push(pkt);
+            }
+            packets
+        };
+        let square = run(0);
+        for mode in [1u8, 2, 3] {
+            let rect = run(mode);
+            if mode == 3 {
+                assert!(rect != square, "no rectangular partition was chosen");
+            }
+        }
     }
 
     /// Re-serialising only the uncompressed header of a coded frame

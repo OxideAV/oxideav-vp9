@@ -600,7 +600,7 @@ typed [`Vp9EncoderOptions`] builders):
 
 | option | default | meaning |
 |---|---|---|
-| `q` | `110` | `base_q_idx` of the inter frames, `1..=255` (smaller = better); keyframes code at 3/4 of it |
+| `q` | `110` | `base_q_idx` of the inter frames, `1..=255` (smaller = better); keyframes code at 3/4 of it, falling to 0.6 of it at coarser quantizers (see the ladder) |
 | `lossless` | `false` | lossless stream (8-bit 4:2:0 input) |
 | `gop` | `0` | keyframe every `gop` frames; `0` = only the first frame. `Vp9Encoder::force_keyframe( )` requests one for the next frame |
 | `effort` | `1` | `0..=4`, see the ladder below |
@@ -649,10 +649,18 @@ bracketing search that starts from the previous frame's level.
 | `3` | the three best motion candidates of a block (reference × mode) given the full evaluation instead of the best by prediction error, the six loop-filter deltas |
 | `4` | level 3 at a different trade (see "Where the bits go" below): the keyframe at 0.55 of `q` instead of 0.75, a motion-vector bit priced at 1/40 of the luma AC quantizer in the motion search instead of 1/26, the block decisions at a multiplier of 1/8 instead of 3/16, and a block that codes no residual also tried split when its cost exceeds 60 bits' worth. The same `q` gives about 1 dB more and more bytes than at the levels below |
 
+Levels 0, 1 and 3 take three of level 4's four decisions as the
+quantizer gets coarser: up to `q = 50` (70 at level 0) they code with
+their own values — keyframe at 0.75 of `q`, a vector bit at 1/26 of the
+AC quantizer, block multiplier 3/16 — from 40 above that on with 0.6,
+1/40 and 1/8, and in between the three move linearly. Level 2 keeps
+its own values at every `q`. Why there and not everywhere is measured
+in "Speed, and the trade below the top level" below.
+
 No level is slower per frame than the same level of 0.0.16 on the
 clips below (level 3 is what took longer than the old level 2; level 4
-is new in the round after it and leaves levels 0–3 byte for byte as
-they were).
+is new in the round after it), and none slower than itself one round
+earlier.
 
 **Threads.** Keyframes and inter frames are both planned as a
 wavefront over superblock rows: a superblock reads the reconstruction
@@ -662,9 +670,15 @@ superblock behind the row above, on as many workers as the budget
 allows, whatever the tile layout. Every superblock sees exactly what
 the serial raster order shows it, and the bytes are the same at every
 count (pinned on frames several superblock rows tall at every effort).
-The motion-based plan, the two bitstream assemblies and the
-loop-filter election of a frame still run on one thread, which is
-what bounds the scaling below.
+Since the round after level 4 the wavefront hands out single
+superblocks per (row, tile column) — a slow one holds back only what
+is below and behind it — the motion-based plan is a wavefront of its
+own, the loop-filter election filters superblock rows as a wavefront
+and runs beside the bitstream assembly; the two assemblies of a frame
+(against the loaded bank, then against the elected one) are what
+still runs on one thread. The tables of this section are the earlier
+state; the current ones are in "Speed, and the trade below the top
+level".
 
 **Measured** (one thread unless stated; Apple-silicon development
 machine shared with other builds, so times vary by about ±10 % between
@@ -962,6 +976,149 @@ above attribute it to:
   loop-filter election are still serial; 1280x720 on four threads is
   44 ms per frame against the black-box encoder's 24 (1.8 times; the
   target is 1.3), and one thread at 720p is 1.4 times its time.
+
+**Speed, and the trade below the top level** (the round after level
+4). Method and clips as above; every time is the least of three to
+five runs of the two builds taken alternately; "before" is the crate
+one round earlier (level 4's round).
+
+What changed, none of it a decision (levels 2 and 4 code the bytes
+they did; so do levels 1 and 3 up to `q = 50` and level 0 up to 70):
+
+* The encode-side loop filter runs on 16-bit samples over per-row
+  prepared decisions instead of the whole-frame driver over widened
+  copies, superblock rows as a wavefront on the thread budget (each
+  row receives the eight rows above it once the row above is one
+  superblock past), for every probe of the level and delta elections
+  and for the final pass. A threaded inter frame elects its filter
+  beside the bitstream assembly, on the per-MI state the planning
+  left, which is compared with the assembler's before it is used.
+* The planning wavefront takes single superblocks per (row, tile
+  column); the motion-based plan runs as a wavefront two superblocks
+  behind the row above, its below-8x8 probe row by row.
+* One thread: the integer search sums bytes on 8-bit content; block
+  error sums and the predictor's plane-edge gather work on row slices;
+  the kernel election leaves its winner in place instead of
+  predicting it again, and a block whose residual does not pay is
+  restored instead of predicted again; the distortion sums of a block
+  take the coefficient energy once and correct it for the non-zero
+  levels, in 64 bits where they provably fit; the quantiser skips the
+  division for coefficients that round to zero; the end of block is
+  found without walking the whole scan; two luma transform sizes that
+  imply the same chroma size share the chroma trial; token tree paths
+  are tabled.
+
+CPU time per frame as a fraction of the same level before (range over
+q = 60 / 100 / 140 / 180), and BD-rate against the same level before:
+
+| clip | effort 0 | effort 1 (default) | effort 2 | effort 3 | effort 4 |
+|---|---|---|---|---|---|
+| mandelbrot | 0.82–0.89, −5.3 % | 0.83–0.88, −8.4 % | 0.81–0.88, same bytes | 0.73–0.81, −2.7 % | 0.71–0.79, same bytes |
+| testsrc2 | 0.79–0.86, −14.4 % | 0.81–0.86, −6.4 % | 0.84–0.90 | 0.70–0.76, −3.5 % | 0.74–0.78 |
+| pan | 0.79–0.93, −0.3 % | 0.71–0.91, −1.6 % | 0.76–0.83 | 0.61–0.92, −1.1 % | 0.64–0.80 |
+| rotation | 0.82–0.92, −0.6 % | 0.80–0.92, −0.9 % | 0.77–0.89 | 0.66–0.91, −0.3 % | 0.69–0.87 |
+| mandelbrot 720p | 0.84–0.90, −5.5 % | 0.79–0.85, −4.4 % | 0.85–0.87 | 0.71–0.77, −3.7 % | 0.70–0.76 |
+| mean BD-rate | −5.2 % | −4.4 % | 0 | −2.2 % | 0 |
+
+(Level 1 was also timed at q = 70 / 80 / 90 / 110 on the two noisy
+clips and `mandelbrot`: 0.82–0.96.) The black-box encoder
+against each level now (negative = it is smaller; before: −32.5 /
+−22.2 / −17.5 / −15.2 / −7.5 %):
+
+| clip | vs effort 0 | vs effort 1 | vs effort 2 | vs effort 3 | vs effort 4 |
+|---|---|---|---|---|---|
+| mandelbrot | −33.2 % | −13.8 % | −13.8 % | −8.5 % | −6.3 % |
+| testsrc2 | −42.8 % | −23.8 % | −24.4 % | −18.3 % | −14.2 % |
+| pan | −10.4 % | −11.3 % | −13.9 % | −13.1 % | −8.5 % |
+| rotation | −35.4 % | −29.1 % | −21.6 % | −15.0 % | −4.4 % |
+| mandelbrot 720p | −24.0 % | −13.8 % | −13.6 % | −6.3 % | −4.1 % |
+| mean | −29.2 % | −18.4 % | −17.5 % | −12.2 % | −7.5 % |
+
+Bytes at one quality (`mandelbrot` 41.0 dB / `testsrc2` 42.0 / pan
+40.0 / rotation 37.5 / 720p 44.0), effort 1: 58 543 / 47 536 / 12 225 /
+16 758 / 88 182 (before: 62 290 / 49 717 / 12 240 / 16 405 / 93 870 —
+the rotation's curve is 2 % above the old one at that one quality and
+below it over the range); effort 3: 56 162 / 45 955 / 11 951 / 14 856 /
+82 887. The clip of the original report at the default, q = 110:
+72 251 bytes at 42.43 dB (67 482 at 41.33 before; the black-box
+encoder needs about 63 300 at 42.43 dB), at 0.80 of the time.
+
+Why the trade is phased in over `q`, and why three of the four: taken
+at every quantizer, the three (keyframe 0.6, 1/40, 1/8) give −8.8 /
+−6.7 / −2.8 / −1.8 / −4.6 % at effort 1 — and on the noisy pan at
+q = 60 the same `q` then codes 2.3 times the bytes at +1.4 dB in 1.21
+times the level's former CPU time (1.08 on the rotation). A level may
+not get slower, so the three start where they cost no time. Stronger
+far ends lose on the rotation (keyframe 0.55: +1.9 %; multiplier 1/7:
++0.3 %; both with 1/48: +3.2 %). Level 0's phase-in starts at 70: at
+50 its time on the pan at q = 100 was 0.94–0.99 of the former. Level 2
+keeps its values: with the exact rate the three take it to 1.10 times
+its former time on the pan at q = 100, and a later phase-in (80–120,
+90–130, 100–140) loses on one noisy clip or the other (+0.3 % pan,
++0.0 % pan, +1.0 % rotation). The fourth decision — a block without
+residual also tried split — is what the rotation needs (−11.5 % at
+effort 1 on its own) and costs 1.4–2.7 times the time; it stays in
+level 4.
+
+Wall milliseconds per frame at 1 / 2 / 4 / 8 threads, default effort,
+q = 100 (the default now codes more bytes at this `q` than before, see
+above), least of four interleaved runs on a machine busy with other
+builds (load 8 of 18 cores); the black-box encoder as in the table
+further up (`-row-mt 1 -tile-columns 2 -crf 30`, process start
+included in every figure):
+
+| | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| 1280x720, before | 92.6 | 61.8 | 47.4 | 43.1 |
+| 1280x720, now | 78.8 | 46.5 | 29.8 | 27.7 |
+| 1280x720, black-box | 62.0 | 40.5 | 24.1 | 19.9 |
+| 1920x1080, before | 236.5 | 169.4 | 127.1 | 106.6 |
+| 1920x1080, now | 194.5 | 133.5 | 85.9 | 62.4 |
+| 1920x1080, black-box | 132.1 | 74.8 | 47.1 | 32.6 |
+
+1280x720 on four threads is 1.24 times the black-box encoder's time
+(1.97 before), one thread 1.27 times. Per inter frame at 720p on four
+threads (stage timers, quiet moments): planning wavefront about 20 ms
+of 58 single-threaded, the two assemblies 5–6, the motion plan under 2,
+the filter election hidden behind the assembly; the keyframe (122 ms
+on four threads, 291 on one) is 4 ms of every frame of this 30-frame
+clip and a third of the 8-frame 1080p clip's time, which is why that
+row scales worse.
+
+448x256, one thread, default effort against the black-box encoder at
+the same PSNR (its time interpolated over PSNR between its `-crf`
+points; milliseconds per frame, ours / its, at q = 60 / 100 / 140 /
+180): `mandelbrot` 18.4 / 19.6, 16.5 / 18.1, 13.9 / 16.1, 9.0 / 11.4;
+`testsrc2` 11.7 / 17.6, 11.2 / 17.8, 11.3 / 17.5, 9.8 / 12.9; pan
+16.0 / 15.8, 12.0 / 13.0, 8.7 / 11.9, 7.5 / 10.7; rotation 21.2 / 31.1,
+16.3 / 23.3, 12.3 / 13.9, 9.4 / 11.2.
+
+Checked: the 100 streams of the tables (five clips, four quantizers,
+five levels) and the two matrices of the sections above run again
+(384 / 384 and, level 4, 192 / 192) decode to exactly this crate's own
+decode with the black-box decoder; 4 clips x 5 levels x 1 / 2 / 3 / 4 /
+8 threads code the same bytes; levels 2 and 4 on the five clips (four
+quantizers), and levels 0–3 at q = 40 / 50 on the rotation, code the
+bytes of the round before.
+
+What remains:
+
+* The default is 18.4 % behind the black-box encoder (22.2 before);
+  the target was 10. What separates it from level 4's 7.5 % is the
+  split trial of blocks without residual and level 3's wider search,
+  neither of which fits in the default's time: the planning of a
+  superblock would have to get about a third cheaper again, or the
+  splits found without coding every candidate (a motion plan that
+  compares sub-sample vectors of the quadrants was not built this
+  round).
+* Speed: the wavefront's critical path — the chain of expensive
+  superblocks down and across the picture — bounds the planning at
+  about 17 ms per 720p frame however many threads there are; the
+  assemblies (tile columns could be assembled side by side) and the
+  keyframe (planned row by row, two superblocks behind the row above)
+  are the serial rest.
+* Not started: below-8x8 intra blocks, mode and reference syntax
+  priced from the probability bank.
 
 **Rectangular partitions** are implemented in the partition search
 (the leaf planner, the transform-size election and the error measures

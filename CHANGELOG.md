@@ -6,6 +6,28 @@ All notable changes to `oxideav-vp9` are recorded here.
 
 ### Changed
 
+- Framework encoder, speed (#28): every effort level takes less CPU
+  time per frame than before on five test clips — 0.79–0.93 /
+  0.71–0.92 / 0.76–0.90 / 0.61–0.92 / 0.64–0.87 of it at efforts 0–4
+  — and threads go further: 1280x720 at the default effort on four
+  threads 47 → 30 ms per frame (1.24 times `libvpx-vp9 -deadline good
+  -cpu-used 1 -row-mt 1`, was 1.97), one thread 93 → 79 ms. The
+  loop-filter election filters superblock rows as a wavefront and runs
+  beside the bitstream assembly; the planning wavefront hands out
+  single superblocks per row and tile column; the motion plan is
+  threaded; the integer search, block error sums, the coefficient
+  election and the quantiser do less work for the same results. The
+  bytes do not depend on the thread count.
+- Framework encoder, size (#28): efforts 0, 1 and 3 take a finer
+  keyframe (0.6 of `q`), cheaper vector bits and a smaller
+  block-decision multiplier as `q` gets coarser (from `q` 50 — 70 at
+  effort 0 — phased in over 40 quantizers). BD-rate against the same
+  effort before, five clips: −5.2 % / −4.4 % / −2.2 % (every clip
+  smaller); the reference encoder is 18.4 % smaller than the default
+  (22.2 % before). The coded bytes of efforts 0, 1 and 3 change above
+  those quantizers, and the same `q` there gives more bytes at a
+  higher PSNR; efforts 2 and 4 code the bytes they did.
+
 - Lossy registry / framework encoder (the batch entry points and
   `reference_search=true` keep their bytes): smaller streams at equal
   PSNR in less time per frame at every effort level (#28). Measured on

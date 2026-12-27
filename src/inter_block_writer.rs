@@ -130,6 +130,11 @@ pub(crate) struct InterBlockSpec {
     /// `mi_size < BLOCK_8X8`, ignored otherwise. `y_mode` and `mv` above
     /// are not read for sub-8x8 blocks.
     pub sub: Option<InterSubBlockSpec>,
+    /// Chroma mode of an **intra** block — `ref_frame[ 0 ] ==
+    /// INTRA_FRAME`, `MiSize >= BLOCK_8X8`; `y_mode` is then the luma
+    /// intra mode (`0..=9`) and the motion fields are unused. Ignored
+    /// on inter blocks.
+    pub uv_mode: u8,
 }
 
 /// Frame-level parameters the inter block writer threads (the subset of
@@ -188,6 +193,11 @@ pub(crate) struct InterBlockProbs<'a> {
     pub interp_filter_probs: &'a [[u8; SWITCHABLE_FILTERS - 1]; INTERP_FILTER_CONTEXTS],
     pub mv_probs: &'a MvProbs,
     pub coef_probs: &'a crate::coef_probs::CoefProbs,
+    /// `y_mode_probs[ BLOCK_SIZE_GROUPS ]` / `uv_mode_probs[ y_mode ]`
+    /// (intra blocks of an inter frame, §6.4.15).
+    pub y_mode_probs:
+        &'a [[u8; crate::mode_info::INTRA_MODES - 1]; crate::mode_info::BLOCK_SIZE_GROUPS],
+    pub uv_mode_probs: &'a [[u8; crate::mode_info::INTRA_MODES - 1]; crate::mode_info::INTRA_MODES],
     /// `segmentation_tree_probs` (only consulted when seg + update_map).
     pub tree_probs: Option<&'a [u8; 7]>,
     /// `segmentation_pred_prob[ 3 ]` (only consulted on the §6.4.12
@@ -385,18 +395,32 @@ pub(crate) fn write_inter_block(
             return Err(Error::Unsupported);
         }
     }
+    // An intra block of the inter frame (§6.4.15): `>= BLOCK_8X8`, off
+    // the SKIP / REF_FRAME segments (whose blocks are inter here).
+    let is_intra = spec.ref_frame[0] == INTRA_FRAME;
+    if is_intra
+        && (is_sub8x8
+            || skip_active
+            || ref_active
+            || spec.ref_frame[1] > INTRA_FRAME
+            || usize::from(spec.y_mode) >= crate::mode_info::INTRA_MODES
+            || usize::from(spec.uv_mode) >= crate::mode_info::INTRA_MODES)
+    {
+        return Err(Error::Unsupported);
+    }
     write_is_inter(
         enc,
-        true,
+        !is_intra,
         ref_active,
         probs.is_inter_prob,
         is_inter_nb,
         &mut counts.noncoef,
     )?;
 
-    // §6.4.10 read_tx_size( !skip || !is_inter ): allow_select = !skip
-    // (is_inter is true). Coded only under TX_MODE_SELECT for >= 8x8.
-    let allow_select = !spec.skip;
+    // §6.4.10 read_tx_size( !skip || !is_inter ): an inter block codes
+    // its size only when it is not skipped, an intra block always.
+    // Coded only under TX_MODE_SELECT for >= 8x8.
+    let allow_select = !spec.skip || is_intra;
     let max_tx_size = MAX_TXSIZE_LOOKUP[spec.mi_size as usize];
     let coded = tx_size_is_coded(allow_select, fctx.tx_mode, spec.mi_size >= BLOCK_8X8);
     if coded {
@@ -411,6 +435,69 @@ pub(crate) fn write_inter_block(
             ctx,
             &mut counts.noncoef,
         )?;
+    }
+
+    if is_intra {
+        // §6.4.15 intra_block_mode_info( ): y_mode under
+        // y_mode_probs[ size_group_lookup[ MiSize ] ], replicated to the
+        // four sub-modes, then uv_mode under uv_mode_probs[ y_mode ];
+        // both counted for §8.4.2.
+        use crate::mode_info::{INTRA_MODE_TREE, SIZE_GROUP_LOOKUP};
+        let ctx = usize::from(SIZE_GROUP_LOOKUP[spec.mi_size as usize]);
+        let (ym, uvm) = (usize::from(spec.y_mode), usize::from(spec.uv_mode));
+        counts.noncoef.y_mode[ctx][ym] += 1;
+        crate::mode_writer::tree_encode(enc, &INTRA_MODE_TREE, i32::from(spec.y_mode), |n| {
+            probs.y_mode_probs[ctx][n]
+        })?;
+        counts.noncoef.uv_mode[ym][uvm] += 1;
+        crate::mode_writer::tree_encode(enc, &INTRA_MODE_TREE, i32::from(spec.uv_mode), |n| {
+            probs.uv_mode_probs[ym][n]
+        })?;
+        let mi = crate::mode_info::Vp9IntraMiBlock {
+            segment_id: spec.segment_id,
+            skip: spec.skip,
+            tx_size: spec.tx_size,
+            ref_frame_0: INTRA_FRAME,
+            ref_frame_1: NONE_REF_FRAME,
+            is_inter: false,
+            y_mode: spec.y_mode,
+            sub_modes: [spec.y_mode; 4],
+            uv_mode: spec.uv_mode,
+        };
+        let rctx = ResidualWriteCtx {
+            mi_cols: fctx.mi_cols,
+            mi_rows: fctx.mi_rows,
+            subsampling_x: fctx.subsampling_x,
+            subsampling_y: fctx.subsampling_y,
+            bit_depth: fctx.bit_depth,
+            lossless: fctx.lossless,
+        };
+        let eob_total = crate::residual_writer::write_residual_intra(
+            enc,
+            &rctx,
+            (r, c),
+            spec.mi_size,
+            &mi,
+            probs.coef_probs,
+            nz,
+            token_cache,
+            coef_src,
+            counts,
+        )?;
+        let result = DecodedBlockResult {
+            skip: spec.skip,
+            tx_size: spec.tx_size as u8,
+            y_mode: spec.y_mode,
+            segment_id: spec.segment_id,
+            ref_frame: [INTRA_FRAME, NONE_REF_FRAME],
+            is_inter: false,
+            eob_total,
+            interp_filter: 0,
+            block_mvs: [[(0, 0); 4]; 2],
+            sub_modes: [spec.y_mode; 4],
+        };
+        decode_block_apply(state, r, c, spec.mi_size, &result);
+        return Ok(());
     }
 
     // §6.4.17 read_ref_frames( ).
@@ -696,6 +783,8 @@ mod tests {
             interp_filter_probs: &fc.interp_filter_probs,
             mv_probs: &fc.mv_probs,
             coef_probs: &fc.coef_probs,
+            y_mode_probs: &fc.y_mode_probs,
+            uv_mode_probs: &fc.uv_mode_probs,
             tree_probs: None,
             pred_prob: None,
         }
@@ -771,6 +860,7 @@ mod tests {
             ref_frame: [LAST_FRAME, NONE_REF_FRAME],
             y_mode: ZEROMV,
             interp_filter: 0,
+            uv_mode: 0,
             mv: [[0, 0], [0, 0]],
             sub: None,
         }

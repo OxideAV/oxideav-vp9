@@ -922,6 +922,7 @@ pub(crate) fn assemble_inter_frame_planned_with_state(
         Box::new(|lr: u32, lc: u32, subsize: u8, state: &Vp9FrameState| {
             let (y_mode, mv, block_skip) = planner(lr, lc, state);
             InterTreeLeaf {
+                uv_mode: 0,
                 mi_size: subsize,
                 tx_size: inferred_tx_size(MAX_TXSIZE_LOOKUP[subsize as usize], tx_mode),
                 y_mode,
@@ -986,6 +987,11 @@ pub(crate) struct InterTreeLeaf {
     /// Sub-8x8 leaves always plan `tx_size = 0` (§6.4.10 codes no bits;
     /// the inferred size is `TX_4X4`).
     pub sub: Option<crate::inter_block_writer::InterSubBlockSpec>,
+    /// Chroma mode of an **intra** leaf (`ref_frame[ 0 ] ==
+    /// INTRA_FRAME`, `MiSize >= BLOCK_8X8`): `y_mode` is then the luma
+    /// intra mode and the block codes its transform size even when
+    /// skipped. Ignored on inter leaves.
+    pub uv_mode: u8,
 }
 
 /// Per-leaf inter planner for [`assemble_inter_frame_tree`]: called once
@@ -1321,6 +1327,8 @@ pub(crate) fn assemble_inter_frame_tree_ctx(
         interp_filter_probs: &ctx.interp_filter_probs,
         mv_probs: &ctx.mv_probs,
         coef_probs: &ctx.coef_probs,
+        y_mode_probs: &ctx.y_mode_probs,
+        uv_mode_probs: &ctx.uv_mode_probs,
         tree_probs: hdr.segmentation.tree_probs.as_ref(),
         pred_prob: hdr.segmentation.pred_prob.as_ref(),
     };
@@ -1439,8 +1447,12 @@ pub(crate) fn assemble_inter_frame_tree_ctx(
                         if lp.tx_size > max_tx {
                             return Err(Error::Unsupported);
                         }
-                        if !tx_size_is_coded(!lp.skip, tx_mode, subsize >= BLOCK_8X8)
-                            && lp.tx_size != inferred_tx_size(max_tx, tx_mode)
+                        let leaf_is_intra = lp.ref_frame[0] == crate::mode_info::INTRA_FRAME;
+                        if !tx_size_is_coded(
+                            !lp.skip || leaf_is_intra,
+                            tx_mode,
+                            subsize >= BLOCK_8X8,
+                        ) && lp.tx_size != inferred_tx_size(max_tx, tx_mode)
                         {
                             return Err(Error::Unsupported);
                         }
@@ -1457,6 +1469,7 @@ pub(crate) fn assemble_inter_frame_tree_ctx(
                             interp_filter: lp.interp_filter,
                             mv: lp.mv,
                             sub: lp.sub,
+                            uv_mode: lp.uv_mode,
                         };
                         let mut src = |p: usize, tx_sz: u32, sx: u32, sy: u32, b: usize| {
                             let n0 = 1usize << (tx_sz + 2);
@@ -2275,6 +2288,7 @@ mod tests {
             tx_size: inferred_tx_size(MAX_TXSIZE_LOOKUP[subsize as usize], tx_mode),
             y_mode: crate::mode_info::ZEROMV,
             interp_filter: 0,
+            uv_mode: 0,
             ref_frame: [crate::mode_info::LAST_FRAME, NONE_REF_FRAME],
             mv: [[0, 0], [0, 0]],
             skip: true,
@@ -2662,6 +2676,7 @@ mod tests {
             tx_size: 0,
             y_mode: ZEROMV,
             interp_filter: 0,
+            uv_mode: 0,
             ref_frame: [LAST_FRAME, NONE_REF_FRAME],
             mv: [[0, 0], [0, 0]],
             skip: true,
@@ -2698,6 +2713,7 @@ mod tests {
             tx_size: 0,
             y_mode: ZEROMV,
             interp_filter: 0,
+            uv_mode: 0,
             ref_frame: [LAST_FRAME, NONE_REF_FRAME],
             mv: [[0, 0], [0, 0]],
             skip: true,

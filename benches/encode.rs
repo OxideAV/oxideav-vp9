@@ -1,7 +1,8 @@
 //! Round-458 encoder benchmarks (Criterion): the default structured
 //! GOP entry on a small moving scene, the plain adaptive chain, and a
 //! lossy keyframe — the profiling targets of the encoder's
-//! byte-identical speedups. Run with `cargo bench --bench encode`.
+//! byte-identical speedups — and the framework encoder at each effort
+//! level. Run with `cargo bench --bench encode`.
 
 use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
 use oxideav_vp9::{
@@ -66,5 +67,65 @@ fn bench_encoder(c: &mut Criterion) {
     k.finish();
 }
 
-criterion_group!(benches, bench_encoder);
+/// The framework encoder ([`oxideav_vp9::Vp9Encoder`]) at each effort
+/// level, serial: eight 320x192 frames of the moving scene, one packet
+/// per frame.
+fn bench_framework(c: &mut Criterion) {
+    use oxideav_core::{
+        CodecId, CodecParameters, Encoder, Frame, PixelFormat, Rational, VideoFrame, VideoPlane,
+    };
+    let (w, h, n) = (320usize, 192usize, 8usize);
+    let (cw, ch) = (w / 2, h / 2);
+    let frames: Vec<Frame> = (0..n)
+        .map(|k| {
+            let px = scene(w, h, k);
+            let (y, uv) = px.split_at(w * h);
+            let (u, v) = uv.split_at(cw * ch);
+            Frame::Video(VideoFrame {
+                pts: Some(k as i64),
+                planes: vec![
+                    VideoPlane {
+                        stride: w,
+                        data: y.to_vec(),
+                    },
+                    VideoPlane {
+                        stride: cw,
+                        data: u.to_vec(),
+                    },
+                    VideoPlane {
+                        stride: cw,
+                        data: v.to_vec(),
+                    },
+                ],
+            })
+        })
+        .collect();
+    let mut g = c.benchmark_group("framework");
+    g.sample_size(10);
+    g.throughput(Throughput::Elements(n as u64));
+    for effort in ["0", "1", "2"] {
+        let mut params = CodecParameters::video(CodecId::new("vp9"));
+        params.width = Some(w as u32);
+        params.height = Some(h as u32);
+        params.pixel_format = Some(PixelFormat::Yuv420P);
+        params.frame_rate = Some(Rational::new(24, 1));
+        params.options.insert("effort", effort);
+        g.bench_function(format!("effort{effort}_320x192_8f"), |b| {
+            b.iter(|| {
+                let mut enc = oxideav_vp9::Vp9Encoder::new(&params).unwrap();
+                let mut bytes = 0usize;
+                for f in black_box(&frames) {
+                    enc.send_frame(f).unwrap();
+                    while let Ok(p) = enc.receive_packet() {
+                        bytes += p.data.len();
+                    }
+                }
+                bytes
+            })
+        });
+    }
+    g.finish();
+}
+
+criterion_group!(benches, bench_encoder, bench_framework);
 criterion_main!(benches);

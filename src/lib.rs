@@ -2807,6 +2807,7 @@ mod encode_roundtrip_tests {
                     tx_size: 0, // inferred under Only4x4
                     y_mode: ZEROMV,
                     interp_filter: 0,
+                    uv_mode: 0,
                     ref_frame: [ref0, NONE_REF_FRAME],
                     mv: [[0, 0], [0, 0]],
                     skip: true,
@@ -3074,6 +3075,7 @@ mod encode_roundtrip_tests {
                 tx_size: 0, // inferred under Only4x4
                 y_mode: ZEROMV,
                 interp_filter: 0,
+                uv_mode: 0,
                 ref_frame: [LAST_FRAME, NONE_REF_FRAME],
                 mv: [[0, 0], [0, 0]],
                 skip,
@@ -3429,6 +3431,7 @@ mod encode_roundtrip_tests {
                     tx_size: 0, // inferred under Only4x4
                     y_mode: ZEROMV,
                     interp_filter: 0,
+                    uv_mode: 0,
                     ref_frame: [ref0, NONE_REF_FRAME],
                     mv: [[0, 0], [0, 0]],
                     skip: true,

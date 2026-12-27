@@ -1355,6 +1355,7 @@ pub(crate) fn plan_keyframe_tree_rd(
             get_ac_quant(plane, &seg, &quant, 0, bd8),
         )
     };
+    let model = crate::rdoq::RdoqModel::tuned(&crate::coef_probs::DEFAULT_COEF_PROBS, bit_depth);
     let new_planner = || IntraRdPlanner {
         targets,
         recon: ReconState::new(mi_cols, mi_rows, ssx, ssy, bit_depth),
@@ -1367,7 +1368,8 @@ pub(crate) fn plan_keyframe_tree_rd(
         tile_cols_log2: u32::from(tile_cols_log2),
         quant: [q(0), q(1), q(2)],
         bit: crate::rdoq::mode_lambda(q(0).1),
-        model: crate::rdoq::RdoqModel::tuned(&crate::coef_probs::DEFAULT_COEF_PROBS, bit_depth),
+        model: &model,
+        sink: None,
         top_modes: top_modes.max(1),
         saved: Default::default(),
         held: Default::default(),
@@ -1573,8 +1575,11 @@ struct IntraRdPlanner<'t> {
     quant: [(i32, i32); 3],
     /// The cost of one syntax bit ([`crate::rdoq::mode_lambda`]).
     bit: u64,
-    /// Token rates under the bank the keyframe codes against.
-    model: crate::rdoq::RdoqModel,
+    /// Token rates under the bank the frame codes against.
+    model: &'t crate::rdoq::RdoqModel,
+    /// When set, every block [`Self::code_plane`] codes leaves its
+    /// quantised levels here, keyed `(plane, x, y)`.
+    sink: Option<KeyedLevels>,
     /// Modes given the full rate-distortion evaluation, of the ten
     /// ranked by prediction error.
     top_modes: usize,
@@ -1721,7 +1726,7 @@ impl IntraRdPlanner<'_> {
             org.copy_from_slice(blk);
             self.model.quantize(blk, dc_q, ac_q, tx_sz);
             crate::rdoq::rdoq_block(
-                &self.model,
+                self.model,
                 &crate::rdoq::RdoqBlock {
                     orig: org,
                     tx_sz,
@@ -1733,6 +1738,9 @@ impl IntraRdPlanner<'_> {
                 },
                 blk,
             );
+            if let Some(sink) = self.sink.as_mut() {
+                sink.push(((plane, sx, sy), blk.to_vec()));
+            }
             let zero = blk.iter().all(|&v| v == 0);
             rate += self
                 .model
@@ -1825,6 +1833,100 @@ impl IntraRdPlanner<'_> {
             }
         }
         best.expect("at least one mode is tried")
+    }
+
+    /// One block of an **inter** frame coded intra: for each of the
+    /// block's two largest transform sizes, the luma mode and the
+    /// chroma mode by [`Self::pick`] (signalling costs under `y_probs`
+    /// / `uv_probs`), the cheaper size coded into the reconstruction.
+    /// Returns the transform size, the modes, the cost (squared error
+    /// plus `lambda` times token and mode bits), whether every block
+    /// quantised to zero, and the levels — or `None`, the block's
+    /// samples then undefined, when the best luma prediction error
+    /// alone exceeds `max_luma_sad`.
+    #[allow(clippy::type_complexity)]
+    fn inter_frame_block(
+        &mut self,
+        r: u32,
+        c: u32,
+        bsize: u8,
+        y_probs: &[u8; crate::mode_info::INTRA_MODES - 1],
+        uv_probs: &[[u8; crate::mode_info::INTRA_MODES - 1]; crate::mode_info::INTRA_MODES],
+        max_luma_sad: u64,
+    ) -> Option<(u32, u8, u8, u64, bool, KeyedLevels)> {
+        use crate::mode_info::INTRA_MODE_TREE;
+        let max_tx = crate::residual::MAX_TXSIZE_LOOKUP[bsize as usize];
+        let least = (0..crate::mode_info::INTRA_MODES as u8)
+            .map(|m| self.mode_sad(r, c, bsize, 0, max_tx, m))
+            .min()
+            .unwrap_or(u64::MAX);
+        if least > max_luma_sad {
+            return None;
+        }
+        let y_bits = |m: u8| -> u64 {
+            u64::from(crate::mode_writer::tree_cost(
+                &INTRA_MODE_TREE,
+                i32::from(m),
+                |n| y_probs[n],
+            ))
+        };
+        let mut best: Option<(u64, u32, u8, u8)> = None;
+        let mut uv_done: Option<(u32, IntraPick)> = None;
+        for tx_size in (max_tx.saturating_sub(1)..=max_tx).rev() {
+            let y = self.pick(r, c, bsize, 0..1, tx_size, &y_bits);
+            let uv_tx = crate::residual::get_uv_tx_size(tx_size, bsize, self.ssx, self.ssy);
+            let uv = match uv_done {
+                Some((t, pick)) if t == uv_tx => pick,
+                _ => {
+                    // The chroma mode is priced under the luma mode of
+                    // the first size tried (the rows differ little
+                    // next to the residual's cost).
+                    let row = &uv_probs[usize::from(y.mode)];
+                    let uv_bits = |m: u8| -> u64 {
+                        u64::from(crate::mode_writer::tree_cost(
+                            &INTRA_MODE_TREE,
+                            i32::from(m),
+                            |n| row[n],
+                        ))
+                    };
+                    let pick = self.pick(r, c, bsize, 1..3, uv_tx, &uv_bits);
+                    uv_done = Some((uv_tx, pick));
+                    pick
+                }
+            };
+            let cost = y.cost + uv.cost + self.bit * u64::from(max_tx - tx_size);
+            if best.is_none_or(|b| cost < b.0) {
+                best = Some((cost, tx_size, y.mode, uv.mode));
+            }
+            if y.all_zero && uv.all_zero {
+                break;
+            }
+        }
+        let (_, tx_size, y_mode, uv_mode) = best?;
+        // Code the winner once more, keeping its levels.
+        let uv_tx = crate::residual::get_uv_tx_size(tx_size, bsize, self.ssx, self.ssy);
+        let uv_row = &uv_probs[usize::from(y_mode)];
+        let uv_cost = u64::from(crate::mode_writer::tree_cost(
+            &INTRA_MODE_TREE,
+            i32::from(uv_mode),
+            |n| uv_row[n],
+        ));
+        self.sink = Some(Vec::new());
+        let mut cost =
+            self.bit * (y_bits(y_mode) + uv_cost) / 256 + self.bit * u64::from(max_tx - tx_size);
+        let mut all_zero = true;
+        for plane in 0..3 {
+            let (tx, mode) = if plane == 0 {
+                (tx_size, y_mode)
+            } else {
+                (uv_tx, uv_mode)
+            };
+            let (d, z) = self.code_plane(r, c, bsize, plane, tx, mode);
+            cost += d;
+            all_zero &= z;
+        }
+        let tokens = self.sink.take().unwrap_or_default();
+        Some((tx_size, y_mode, uv_mode, cost, all_zero, tokens))
     }
 
     fn node(&mut self, r: u32, c: u32, bsize: u8) -> IntraSubtree {
@@ -5062,6 +5164,7 @@ fn plan_sub8x8_leaf(
         tx_size: 0,
         y_mode: ZEROMV, // ignored for sub-8x8 (per-cell modes apply)
         interp_filter: filt,
+        uv_mode: 0,
         ref_frame: [LAST_FRAME, NONE_REF_FRAME],
         mv: [[0, 0], [0, 0]],
         skip,
@@ -5271,6 +5374,10 @@ pub(crate) struct EncTuning {
     /// The partition search also tries a node the motion-based plan
     /// split into four whole quadrants as one block.
     pub rd_merge: bool,
+    /// The partition search also tries a block that needs a residual
+    /// as an intra block (predicted from its decoded neighbours in
+    /// the same frame).
+    pub inter_intra: bool,
     /// Sub-pel refinement probes the four axis neighbours and one
     /// diagonal per granularity instead of descending over all eight
     /// neighbours until none improves.
@@ -5363,6 +5470,7 @@ impl EncTuning {
         rd_depth: None,
         rd_modes: 1,
         rd_merge: false,
+        inter_intra: false,
         subpel_cross: false,
         intra_modes: 1,
     };
@@ -5391,6 +5499,7 @@ impl EncTuning {
             rd_depth: Some(3),
             rd_modes: 1,
             rd_merge: false,
+            inter_intra: true,
             subpel_cross: true,
             intra_modes: 2,
         };
@@ -5787,6 +5896,34 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
         // search only).
         let last_cost: std::cell::Cell<Option<u64>> = std::cell::Cell::new(None);
         let want_cost = pattern && seg_election.is_none() && tuning.rd_depth.is_some();
+        let want_intra = want_cost && tuning.inter_intra && rdoq_model.is_some();
+        let intra_planner = rdoq_model.as_ref().filter(|_| want_intra).map(|model| {
+            let bd8 = hdr.color_config.bit_depth;
+            let q = |plane: usize| {
+                (
+                    get_dc_quant(plane, &seg, &quant, 0, bd8),
+                    get_ac_quant(plane, &seg, &quant, 0, bd8),
+                )
+            };
+            RefCell::new(IntraRdPlanner {
+                targets,
+                recon: ReconState::new(0, 0, ssx, ssy, bit_depth),
+                modes: Vec::new(),
+                mi_rows,
+                mi_cols,
+                ssx,
+                ssy,
+                bit_depth,
+                tile_cols_log2,
+                quant: [q(0), q(1), q(2)],
+                bit: crate::rdoq::mode_lambda(q(0).1),
+                model,
+                sink: None,
+                top_modes: tuning.intra_modes.max(1),
+                saved: Default::default(),
+                held: Default::default(),
+            })
+        });
         let rd_bit =
             crate::rdoq::mode_lambda(get_ac_quant(0, &seg, &quant, 0, hdr.color_config.bit_depth));
 
@@ -6142,6 +6279,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                             tx_size: max_tx,
                             y_mode: ZEROMV,
                             interp_filter: 0,
+                            uv_mode: 0,
                             ref_frame: [LAST_FRAME, NONE_REF_FRAME],
                             mv: [[0, 0], [0, 0]],
                             skip: true,
@@ -6369,7 +6507,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                     }
                 }
                 let mut finish =
-                    |mut choice: Cand| -> (InterTreeLeaf, u64, Vec<(usize, u32, u32)>) {
+                    |mut choice: Cand| -> (InterTreeLeaf, u64, Vec<(usize, u32, u32)>, u64) {
                         let is_compound = choice.0[1] > crate::mode_info::INTRA_FRAME;
                         // §6.4.16 mode mapping: a NEWMV whose vector(s) equal a §6.5
                         // predictor codes the predictor-referencing mode instead —
@@ -6463,6 +6601,13 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                             bit_depth,
                             filt,
                         );
+                        // The prediction's luma error: what an intra
+                        // prediction of the block has to come near.
+                        let pred_sad = if want_intra {
+                            leaf_luma_sad(targets, &work.planes, r, c, subsize, mi_cols, mi_rows)
+                        } else {
+                            0
+                        };
 
                         // Per-leaf transform-size election + skip election, then the
                         // decoder-mirror reconstruction replay for non-skip leaves.
@@ -6604,6 +6749,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                             tx_size: if skip { max_tx } else { tx },
                             y_mode: choice.1,
                             interp_filter: filt,
+                            uv_mode: 0,
                             ref_frame: choice.0,
                             mv: choice.2,
                             skip,
@@ -6631,8 +6777,100 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                         } else {
                             0
                         };
-                        (leaf, cost, keys)
+                        (leaf, cost, keys, pred_sad)
                     };
+
+                // The decided inter block against the same block coded
+                // intra (only a block that needs a residual: one the
+                // references already predict has nothing to gain). The
+                // inter result is live in `work` / the token cache on
+                // entry, and so is the winner on return.
+                let try_intra = |leaf: InterTreeLeaf,
+                                 cost: u64,
+                                 keys: &[(usize, u32, u32)],
+                                 pred_sad: u64|
+                 -> (InterTreeLeaf, u64) {
+                    let Some(intra) = intra_planner.as_ref().filter(|_| !leaf.skip) else {
+                        return (leaf, cost);
+                    };
+                    let mut intra = intra.borrow_mut();
+                    let rect = |plane: usize| {
+                        let (sx, sy) =
+                            (usize::from(plane > 0 && ssx), usize::from(plane > 0 && ssy));
+                        (
+                            (c as usize * 8) >> sx,
+                            (r as usize * 8) >> sy,
+                            (num8x8 as usize * 8) >> sx,
+                            (num8x8 as usize * 8) >> sy,
+                        )
+                    };
+                    let mut kept: [Vec<u16>; 3] = std::mem::take(&mut intra.held);
+                    {
+                        let w = work.borrow();
+                        for (plane, buf) in kept.iter_mut().enumerate() {
+                            let (x, y, ww, h) = rect(plane);
+                            save_region(&w.planes[plane], x, y, ww, h, buf);
+                        }
+                    }
+                    let size_group =
+                        usize::from(crate::mode_info::SIZE_GROUP_LOOKUP[subsize as usize]);
+                    std::mem::swap(&mut intra.recon, &mut *work.borrow_mut());
+                    let coded = intra.inter_frame_block(
+                        r,
+                        c,
+                        subsize,
+                        &driver.base.y_mode_probs[size_group],
+                        &driver.base.uv_mode_probs,
+                        pred_sad + pred_sad / 2,
+                    );
+                    std::mem::swap(&mut intra.recon, &mut *work.borrow_mut());
+                    // Syntax next to the modes: the intra flag against
+                    // an inter block's, the skip flag, the transform
+                    // size.
+                    let flag = u64::from(crate::entropy_model::bool_cost(
+                        0,
+                        driver.base.is_inter_prob[0].max(1),
+                    )) + 2 * 256;
+                    let won = coded.filter(|(_, _, _, intra_cost, _, _)| {
+                        intra_cost + rd_bit * flag / 256 < cost
+                    });
+                    let out = match won {
+                        Some((tx_size, y_mode, uv_mode, intra_cost, all_zero, tokens)) => {
+                            let mut cache = token_cache.borrow_mut();
+                            for k in keys {
+                                cache.remove(k);
+                            }
+                            if !all_zero {
+                                cache.extend(tokens);
+                            }
+                            (
+                                InterTreeLeaf {
+                                    mi_size: subsize,
+                                    tx_size,
+                                    y_mode,
+                                    interp_filter: 0,
+                                    uv_mode,
+                                    ref_frame: [crate::mode_info::INTRA_FRAME, NONE_REF_FRAME],
+                                    mv: [[0, 0], [0, 0]],
+                                    skip: all_zero,
+                                    segment_id: 0,
+                                    sub: None,
+                                },
+                                intra_cost + rd_bit * flag / 256,
+                            )
+                        }
+                        None => {
+                            let mut w = work.borrow_mut();
+                            for (plane, buf) in kept.iter().enumerate() {
+                                let (x, y, ww, h) = rect(plane);
+                                restore_region(&mut w.planes[plane], x, y, ww, h, buf);
+                            }
+                            (leaf, cost)
+                        }
+                    };
+                    intra.held = kept;
+                    out
+                };
 
                 // The candidates given the full evaluation: the best by
                 // score, then the runners-up that differ from it.
@@ -6649,7 +6887,8 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                     }
                 }
                 if ordered.len() == 1 {
-                    let (leaf, cost, _) = finish(choice);
+                    let (leaf, cost, keys, pred_sad) = finish(choice);
+                    let (leaf, cost) = try_intra(leaf, cost, &keys, pred_sad);
                     last_cost.set(Some(cost));
                     return leaf;
                 }
@@ -6662,11 +6901,10 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                         (num8x8 as usize * 8) >> sy,
                     )
                 };
-                type KeptTokens = Vec<((usize, u32, u32), Vec<i64>)>;
-                type Kept = (InterTreeLeaf, u64, KeptTokens, [Vec<u16>; 3]);
+                type Kept = (InterTreeLeaf, u64, KeyedLevels, [Vec<u16>; 3], u64);
                 let mut best: Option<Kept> = None;
                 for cand in ordered {
-                    let (leaf, cost, keys) = finish(cand);
+                    let (leaf, cost, keys, pred_sad) = finish(cand);
                     let mut cache = token_cache.borrow_mut();
                     if best.as_ref().is_none_or(|b| cost < b.1) {
                         let toks = keys
@@ -6680,14 +6918,14 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                             let (x, y, ww, h) = rect(plane);
                             save_region(&w.planes[plane], x, y, ww, h, buf);
                         }
-                        best = Some((leaf, cost, toks, planes));
+                        best = Some((leaf, cost, toks, planes, pred_sad));
                     } else {
                         for k in keys {
                             cache.remove(&k);
                         }
                     }
                 }
-                let (leaf, cost, toks, planes) = best.expect("at least one candidate");
+                let (leaf, cost, toks, planes, pred_sad) = best.expect("at least one candidate");
                 {
                     let mut w = work.borrow_mut();
                     for (plane, buf) in planes.iter().enumerate() {
@@ -6695,7 +6933,9 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                         restore_region(&mut w.planes[plane], x, y, ww, h, buf);
                     }
                 }
+                let keys: Vec<(usize, u32, u32)> = toks.iter().map(|t| t.0).collect();
                 token_cache.borrow_mut().extend(toks);
+                let (leaf, cost) = try_intra(leaf, cost, &keys, pred_sad);
                 last_cost.set(Some(cost));
                 leaf
             });
@@ -6717,6 +6957,7 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                         tx_size: MAX_TXSIZE_LOOKUP[subsize as usize],
                         y_mode: ZEROMV,
                         interp_filter: 0,
+                        uv_mode: 0,
                         ref_frame: [LAST_FRAME, NONE_REF_FRAME],
                         mv: [[0, 0], [0, 0]],
                         skip: true,
@@ -6982,6 +7223,9 @@ struct InterPass {
     partitions: Option<InterPartitionMap>,
 }
 
+/// Quantised levels of transform blocks with their `(plane, x, y)`.
+type KeyedLevels = Vec<((usize, u32, u32), Vec<i64>)>;
+
 /// Quantised levels per transform block, keyed `(plane, x, y)`.
 type TokenCache = std::collections::HashMap<(usize, u32, u32), Vec<i64>>;
 
@@ -6992,7 +7236,7 @@ struct RdSubtree {
     cost: u64,
     partitions: Vec<((u32, u32, u8), u8)>,
     leaves: Vec<((u32, u32), crate::frame_writer::InterTreeLeaf)>,
-    tokens: Vec<((usize, u32, u32), Vec<i64>)>,
+    tokens: KeyedLevels,
 }
 
 /// Estimated syntax bits (`1/256` bit) of an inter leaf's mode
@@ -7068,8 +7312,9 @@ fn apply_inter_leaf(
     leaf: &crate::frame_writer::InterTreeLeaf,
 ) {
     use crate::residual::{NUM_4X4_BLOCKS_HIGH_LOOKUP, NUM_4X4_BLOCKS_WIDE_LOOKUP};
+    let intra = leaf.ref_frame[0] == crate::mode_info::INTRA_FRAME;
     let compound = leaf.ref_frame[1] > crate::mode_info::INTRA_FRAME;
-    let lists = 1 + usize::from(compound);
+    let lists = if intra { 0 } else { 1 + usize::from(compound) };
     let mut block_mvs = [[(0i16, 0i16); 4]; 2];
     let mut y_mode = leaf.y_mode;
     if let Some(sub) = leaf.sub.as_ref() {
@@ -7105,11 +7350,15 @@ fn apply_inter_leaf(
         y_mode,
         segment_id: leaf.segment_id,
         ref_frame: leaf.ref_frame,
-        is_inter: true,
+        is_inter: !intra,
         eob_total: u32::from(!leaf.skip),
         interp_filter: leaf.interp_filter,
         block_mvs,
-        sub_modes: [crate::mode_info::DC_PRED; 4],
+        sub_modes: if intra {
+            [leaf.y_mode; 4]
+        } else {
+            [crate::mode_info::DC_PRED; 4]
+        },
     };
     crate::decode_block::decode_block_apply(state, r, c, leaf.mi_size, &result);
 }
@@ -7770,6 +8019,7 @@ pub(crate) fn encode_pframe_lossy_scaled(
                 tx_size: if skip { max_tx } else { tx },
                 y_mode: choice.1,
                 interp_filter: filt,
+                uv_mode: 0,
                 ref_frame: choice.0,
                 mv: choice.2,
                 skip,
@@ -13712,6 +13962,7 @@ mod tests {
                 tx_size: 0,
                 y_mode: ZEROMV,
                 interp_filter: 0,
+                uv_mode: 0,
                 ref_frame: [LAST_FRAME, NONE_REF_FRAME],
                 mv: [[0, 0], [0, 0]],
                 skip: false,
@@ -13872,6 +14123,7 @@ mod tests {
                 tx_size: 0,
                 y_mode,
                 interp_filter: 0,
+                uv_mode: 0,
                 ref_frame,
                 mv,
                 skip: false,
@@ -13979,6 +14231,7 @@ mod tests {
                 tx_size: 0,
                 y_mode: ZEROMV,
                 interp_filter: 0,
+                uv_mode: 0,
                 ref_frame: [LAST_FRAME, NONE_REF_FRAME],
                 mv: [[0, 0], [0, 0]],
                 skip: false,
@@ -14101,6 +14354,7 @@ mod tests {
                     tx_size: 0,
                     y_mode: ZEROMV,
                     interp_filter: 0,
+                    uv_mode: 0,
                     ref_frame: [LAST_FRAME, NONE_REF_FRAME],
                     mv: [[0, 0], [0, 0]],
                     skip: false,
@@ -14206,6 +14460,7 @@ mod tests {
                 tx_size: 0,
                 y_mode: ZEROMV,
                 interp_filter: 0,
+                uv_mode: 0,
                 ref_frame: [LAST_FRAME, NONE_REF_FRAME],
                 mv: [[0, 0], [0, 0]],
                 skip: false,
@@ -17250,6 +17505,87 @@ mod entropy_mirror_tests {
         assert!(
             rd_bytes < mean_bytes && rd_sse < mean_sse,
             "rd {rd_bytes} B / sse {rd_sse} vs mean rule {mean_bytes} B / sse {mean_sse}"
+        );
+    }
+
+    /// A scene cut in an inter frame: with intra blocks allowed the
+    /// frame after the cut codes blocks from their neighbours in the
+    /// same frame (the motion field shows them as intra), costs fewer
+    /// bytes than coding the new picture as a residual against the old
+    /// one, and still decodes to exactly the encoder's reconstruction.
+    #[test]
+    fn a_scene_cut_codes_intra_blocks_inside_the_inter_frame() {
+        let (w, h) = (128usize, 96usize);
+        let scene = |k: usize, cut: bool| -> Vec<u8> {
+            let mut px = Vec::with_capacity(w * h * 3 / 2);
+            for y in 0..h {
+                for x in 0..w {
+                    let v: i32 = if cut {
+                        // Flat regions with sharp vertical bars.
+                        if (x / 11 + k) % 3 == 0 {
+                            210
+                        } else {
+                            40 + (y as i32 / 24) * 30
+                        }
+                    } else {
+                        (128.0 + 60.0 * ((x + 2 * k) as f64 / 13.0).sin() * (y as f64 / 9.0).cos())
+                            as i32
+                    };
+                    px.push(v.clamp(0, 255) as u8);
+                }
+            }
+            px.resize(w * h * 3 / 2, 128);
+            px
+        };
+        let fmt = LossyFormat::YUV420_8;
+        let run = |inter_intra: bool| -> (Vec<usize>, usize) {
+            let mut enc = LossyGopEncoder::new(w as u32, h as u32, 100, fmt, ChainModel::Adaptive)
+                .expect("enc")
+                .with_tuning(EncTuning {
+                    inter_intra,
+                    ..EncTuning::for_effort(1)
+                });
+            let mut dec = Vp9SequenceDecoder::new();
+            let mut sizes = Vec::new();
+            let mut intra_mis = 0usize;
+            for k in 0..5 {
+                let src = scene(k, k >= 2);
+                let pkt = enc
+                    .push(&padded_targets_from_u8(&src, w as u32, h as u32, fmt))
+                    .expect("push");
+                sizes.push(pkt.len());
+                let out = dec.push_frame(&pkt).expect("decode").expect("shown");
+                let recon = enc.prev_recon.as_ref().expect("recon");
+                for y in 0..h {
+                    for x in 0..w {
+                        assert_eq!(
+                            i32::from(out.y[y * w + x]),
+                            recon.planes[0].get(x, y),
+                            "frame {k} ({x}, {y})"
+                        );
+                    }
+                }
+                if k == 2 {
+                    let field = enc.prev_field.as_ref().expect("field");
+                    intra_mis = field
+                        .ref_frames
+                        .iter()
+                        .step_by(2)
+                        .filter(|&&rf| rf == crate::mode_info::INTRA_FRAME)
+                        .count();
+                }
+            }
+            (sizes, intra_mis)
+        };
+        let (plain, plain_intra) = run(false);
+        let (mixed, mixed_intra) = run(true);
+        assert_eq!(plain_intra, 0);
+        assert!(mixed_intra > 48, "{mixed_intra} intra MIs at the cut");
+        assert!(
+            10 * mixed[2] < 9 * plain[2],
+            "cut frame: {} B with intra blocks, {} B without",
+            mixed[2],
+            plain[2]
         );
     }
 

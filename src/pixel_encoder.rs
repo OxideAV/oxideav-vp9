@@ -8587,27 +8587,40 @@ fn swap_uncompressed_header(
     new_hdr: &Vp9FrameHeader,
     bytes: &[u8],
 ) -> Option<Vec<u8>> {
-    // The header length does not depend on the value of its
-    // `header_size_in_bytes` field, and the field is the header's last
-    // syntax element: find the value under which the serialisation
-    // reproduces the frame's first bytes.
+    // `header_size_in_bytes` (the compressed header's length, which
+    // the frame's own first assembly computed) is a fixed-width field:
+    // serialising the header with the field all zeros and all ones
+    // shows where its bits are, and the frame's first bytes must equal
+    // the zero form everywhere else.
     let mut probe = *old_hdr;
-    probe.header_size_in_bytes = 1;
-    let len = crate::header_writer::write_uncompressed_header(&probe)
-        .ok()?
-        .len();
-    if bytes.len() < len {
+    probe.header_size_in_bytes = 0;
+    let zeros = crate::header_writer::write_uncompressed_header(&probe).ok()?;
+    probe.header_size_in_bytes = u16::MAX;
+    let ones = crate::header_writer::write_uncompressed_header(&probe).ok()?;
+    let len = zeros.len();
+    if ones.len() != len || bytes.len() < len {
         return None;
     }
-    let parsed = crate::header::parse_uncompressed_header(bytes).ok()?;
-    let mut old = *old_hdr;
-    old.header_size_in_bytes = parsed.header_size_in_bytes;
-    let old_bytes = crate::header_writer::write_uncompressed_header(&old).ok()?;
-    if old_bytes.len() != len || bytes[..len] != old_bytes[..] {
+    let mut size = 0u32;
+    let mut field_bits = 0u32;
+    for ((&z, &o), &b) in zeros.iter().zip(&ones).zip(&bytes[..len]) {
+        let mask = z ^ o;
+        if (b ^ z) & !mask != 0 {
+            return None;
+        }
+        for bit in (0..8).rev() {
+            if mask >> bit & 1 == 1 {
+                size = size << 1 | u32::from(b >> bit & 1);
+                field_bits += 1;
+            }
+        }
+    }
+    if field_bits != 16 {
         return None;
     }
+    let header_size = u16::try_from(size).ok()?;
     let mut new = *new_hdr;
-    new.header_size_in_bytes = parsed.header_size_in_bytes;
+    new.header_size_in_bytes = header_size;
     let mut out = crate::header_writer::write_uncompressed_header(&new).ok()?;
     out.extend_from_slice(&bytes[len..]);
     Some(out)
@@ -17625,6 +17638,61 @@ mod entropy_mirror_tests {
             Some(&bytes1[..])
         );
         assert_eq!(swap_uncompressed_header(&hdr2, &hdr, &bytes0), None);
+
+        // An inter frame's header (reference indices, sign biases,
+        // interpolation filter, deltas) swaps the same way.
+        let mut phdr = lossless_pframe_header_fmt(w, h, fmt);
+        phdr.error_resilient_mode = false;
+        phdr.quantization.base_q_idx = 90;
+        phdr.quantization.lossless = false;
+        phdr.ref_frame_idx = Some([0, 1, 1]);
+        let (kf_bytes, kf_recon) = (
+            bytes0,
+            encode_keyframe_lossy_tree(&hdr, &targets, &plan)
+                .expect("encode")
+                .1,
+        );
+        let _ = kf_bytes;
+        let crop = |p: &Plane, vw: usize, vh: usize| -> Vec<i32> {
+            (0..vh)
+                .flat_map(|y| (0..vw).map(move |x| (x, y)))
+                .map(|(x, y)| p.get(x, y))
+                .collect()
+        };
+        let (cw, ch) = fmt.chroma_dims(w, h);
+        let planes = [
+            crop(&kf_recon.planes[0], w as usize, h as usize),
+            crop(&kf_recon.planes[1], cw, ch),
+            crop(&kf_recon.planes[2], cw, ch),
+        ];
+        let reference: [(&[i32], usize); 3] =
+            [(&planes[0], w as usize), (&planes[1], cw), (&planes[2], cw)];
+        let encode = |h2: &Vp9FrameHeader| {
+            encode_pframe_lossy_tree_motion_opts(
+                h2,
+                &targets,
+                &reference,
+                None,
+                w,
+                h,
+                PFRAME_SEARCH_RANGE,
+                true,
+                true,
+                &InterEncodeOpts::default(),
+            )
+            .expect("inter encode")
+            .bytes
+        };
+        let p0 = encode(&phdr);
+        let mut phdr2 = phdr;
+        phdr2.loop_filter.level = 11;
+        phdr2.loop_filter.delta_enabled = true;
+        let p1 = encode(&phdr2);
+        assert_ne!(p0, p1);
+        assert_eq!(
+            swap_uncompressed_header(&phdr, &phdr2, &p0).as_deref(),
+            Some(&p1[..])
+        );
     }
 
     /// The closed-loop keyframe plan is the same at every worker count
